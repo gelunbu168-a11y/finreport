@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +17,14 @@ REQUIRED: tuple[str, ...] = ("fiscal_period", "file", "status", "sha256", "sourc
 
 class ManifestContractTests(unittest.TestCase):
     """SEC 下载清单的离线契约测试。"""
+
+    def setUp(self) -> None:
+        """离线契约测试声明测试 UA，避免触碰真实 SEC 配置。"""
+        patcher = patch.dict(
+            os.environ, {"SEC_USER_AGENT": "UnitTestResearch/1.0 (ci@finreport-tests.invalid)"}
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def filing(self) -> sec_edgar.SECFiling:
         """构造一条标准 10-K 记录。"""

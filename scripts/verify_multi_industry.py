@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import random
@@ -7,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -16,10 +18,12 @@ from finreport.paths import FinreportPaths
 from finreport.text_norm import estimate_tokens
 
 # 本机多行业真实财报验收：ingest → read brief → read search → read trace。
+# 样本根目录由 --samples-dir / FINREPORT_SAMPLES_DIR 指定，需包含 _SAMPLES 列出的六个文件；
+# 也接受按文件名递归的扁平 raw 目录。home 为独立临时目录，绝不清理用户固定的验收目录。
 
 _ROOT = Path(__file__).resolve().parents[1]
-_DATA = _ROOT.parent / "data"
-_HOME = Path("/tmp/finreport_multi_verify")
+_DATA = Path(os.environ.get("FINREPORT_SAMPLES_DIR", str(_ROOT.parent / "data")))
+_HOME: Path | None = None
 _EPS_ZERO = re.compile(r"\|[^|]*(?:EPS|每股|per\s*share|/sh)[^|]*\|\s*0(?:\s*\||$)", re.I)
 _CROSS_TABLE = re.compile(r"权益变动|權益變動|綜合收益表|综合收益表|全面收益表")
 _NUMERIC_CELL = re.compile(r"^\d[\d,.]*$")
@@ -74,12 +78,21 @@ _SAMPLES = (
 )
 
 
-def _cli(argv: list[str]) -> tuple[int, str, str]:
+def _resolve(data_dir: Path, relative: str) -> Path | None:
+    """按约定路径取样本，兼容扁平 raw 目录按文件名递归查找。"""
+    direct = data_dir / relative
+    if direct.is_file():
+        return direct
+    hits = sorted(data_dir.rglob(Path(relative).name))
+    return hits[0] if hits else None
+
+
+def _cli(argv: list[str], home: Path) -> tuple[int, str, str]:
     """调用统一 CLI；验收期间不启用 VLM。"""
     env = os.environ.copy()
     env.pop("DOCPARSE_VLM_API_KEY", None)
     result = subprocess.run(
-        [sys.executable, "-m", "finreport", "--home", str(_HOME), *argv],
+        [sys.executable, "-m", "finreport", "--home", str(home), *argv],
         capture_output=True,
         text=True,
         check=False,
@@ -89,7 +102,7 @@ def _cli(argv: list[str]) -> tuple[int, str, str]:
     return result.returncode, result.stdout, result.stderr
 
 
-def _check(sample: tuple[str, ...]) -> dict[str, Any]:
+def _check(sample: tuple[str, ...], home: Path) -> dict[str, Any]:
     """逐份执行五条硬红线。"""
     ticker, market, industry, period, relative = sample
     started = time.perf_counter()
@@ -104,22 +117,31 @@ def _check(sample: tuple[str, ...]) -> dict[str, Any]:
         "briefTokens": 0,
         "异动条数": 0,
         "耗时(s)": 0.0,
+        "质量状态": "-",
+        "质量告警": [],
         "校验": "FAIL",
         "失败原因": [],
     }
     reasons: list[str] = []
-    source = _DATA / relative
-    if not source.exists():
-        row["失败原因"] = [f"样本不存在: {source}"]
+    source = _resolve(_DATA, relative)
+    if source is None:
+        row["失败原因"] = [f"样本不存在: {_DATA / relative}"]
         return row
 
     code, out, err = _cli(
-        ["ingest", str(source), "--ticker", ticker, "--market", market, "--period", period]
+        ["ingest", str(source), "--ticker", ticker, "--market", market, "--period", period],
+        home,
     )
     if code != 0:
         row["失败原因"] = [f"ingest: {err.strip()[:160]}"]
         return row
     ingest = json.loads(out)
+    row["质量状态"] = str(ingest.get("quality_status") or "-")
+    quality_checks = ingest.get("quality_checks") or []
+    row["质量告警"] = [
+        f"{check.get('code')}={check.get('status')}: {check.get('message', '')[:120]}"
+        for check in quality_checks
+    ]
     doc_id = str(ingest.get("doc_id") or "")
     compression = ingest.get("compression") or {}
     raw_tokens = int(compression.get("statements_raw_tokens") or 0)
@@ -128,7 +150,7 @@ def _check(sample: tuple[str, ...]) -> dict[str, Any]:
     if raw_tokens:
         row["压缩率"] = f"{(1 - compact_tokens / raw_tokens) * 100:.1f}%"
 
-    code, out, err = _cli(["read", "brief", ticker, "--period", period])
+    code, out, err = _cli(["read", "brief", ticker, "--period", period], home)
     if code != 0:
         row["失败原因"] = [f"brief: {err.strip()[:160]}"]
         return row
@@ -176,7 +198,7 @@ def _check(sample: tuple[str, ...]) -> dict[str, Any]:
             reasons.append("600519 资产负债表头含纯数字")
         if any(re.search(r"附注|附註|note", cell, re.I) for cell in header):
             reasons.append("600519 资产负债表头含附注列")
-    db = FinreportDB(FinreportPaths(_HOME))
+    db = FinreportDB(FinreportPaths(home))
     if market == "us":
         views = db.get_statement_views(doc_id)
         if len(views) < 3:
@@ -237,7 +259,8 @@ def _check(sample: tuple[str, ...]) -> dict[str, Any]:
             reasons.append("radar.json 含脆弱比率字段")
 
     code, _out, err = _cli(
-        ["read", "search", ticker, "revenue" if market == "us" else "收入", "--period", period]
+        ["read", "search", ticker, "revenue" if market == "us" else "收入", "--period", period],
+        home,
     )
     if code != 0:
         reasons.append(f"search: {err.strip()[:120]}")
@@ -245,7 +268,9 @@ def _check(sample: tuple[str, ...]) -> dict[str, Any]:
     refs = [str(item.get("short_id") or "") for item in db.list_refs(doc_id)]
     refs = [ref for ref in refs if ref]
     for ref in random.Random(ticker).sample(refs, min(3, len(refs))):
-        code, _out, err = _cli(["read", "trace", ticker, ref, "--period", period])
+        code, _out, err = _cli(
+            ["read", "trace", ticker, ref, "--period", period], home
+        )
         if code != 0:
             reasons.append(f"trace {ref}: {err.strip()[:80]}")
 
@@ -257,30 +282,51 @@ def _check(sample: tuple[str, ...]) -> dict[str, Any]:
 
 def main() -> int:
     """执行验收并打印 Markdown 汇总表。"""
-    shutil.rmtree(_HOME, ignore_errors=True)
-    _HOME.mkdir(parents=True)
-    rows = [_check(sample) for sample in _SAMPLES]
-    columns = (
-        "公司",
-        "市场",
-        "行业/格式",
-        "原始Tokens",
-        "压缩Tokens",
-        "压缩率",
-        "全文压缩率",
-        "briefTokens",
-        "异动条数",
-        "耗时(s)",
-        "校验",
+    global _DATA
+    cli = argparse.ArgumentParser(description="六份多市场财报验收")
+    cli.add_argument(
+        "--samples-dir",
+        default=str(_DATA),
+        help="样本根目录（需含 _SAMPLES 的六个相对路径；也支持按文件名递归的扁平 raw 目录）",
     )
-    print("| " + " | ".join(columns) + " |")
-    print("| " + " | ".join(":---" for _ in columns) + " |")
-    for row in rows:
-        print("| " + " | ".join(str(row.get(column, "")) for column in columns) + " |")
-    for row in rows:
-        if row["校验"] == "FAIL":
-            print(f"- {row['公司']}: " + "；".join(row["失败原因"]))
-    return 0 if all(row["校验"] == "PASS" for row in rows) else 1
+    cli.add_argument("--home", default="", help="独立状态 home；缺省时自动创建临时目录")
+    args = cli.parse_args()
+    _DATA = Path(args.samples_dir).expanduser().resolve()
+    created_home = not args.home
+    home = (
+        Path(tempfile.mkdtemp(prefix="finreport_accept_"))
+        if created_home
+        else Path(args.home).expanduser().resolve()
+    )
+    try:
+        rows = [_check(sample, home) for sample in _SAMPLES]
+        columns = (
+            "公司",
+            "市场",
+            "行业/格式",
+            "原始Tokens",
+            "压缩Tokens",
+            "压缩率",
+            "全文压缩率",
+            "briefTokens",
+            "异动条数",
+            "耗时(s)",
+            "质量状态",
+            "校验",
+        )
+        print("| " + " | ".join(columns) + " |")
+        print("| " + " | ".join(":---" for _ in columns) + " |")
+        for row in rows:
+            print("| " + " | ".join(str(row.get(column, "")) for column in columns) + " |")
+        for row in rows:
+            if row["校验"] == "FAIL":
+                print(f"- {row['公司']} 失败原因: " + "；".join(row["失败原因"]))
+            if row["质量告警"]:
+                print(f"- {row['公司']} 质量告警: " + "；".join(row["质量告警"]))
+        return 0 if all(row["校验"] == "PASS" for row in rows) else 1
+    finally:
+        if created_home:
+            shutil.rmtree(home, ignore_errors=True)
 
 
 __all__: list[str] = []

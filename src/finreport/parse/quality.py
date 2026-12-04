@@ -94,4 +94,35 @@ def build_quality(
     }
 
 
-__all__ = ["build_quality", "pdf_digit_gate", "xbrl_verify"]
+_MAX_SUMMARY_CHECKS = 8
+_MAX_SUMMARY_SAMPLES = 5
+_MAX_SUMMARY_SAMPLE_CHARS = 80
+_MAX_SUMMARY_MESSAGE_CHARS = 160
+
+
+def compact_checks(quality: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """摘要用的非 PASS 检查：限数量、限消息与样本长度。"""
+    if not isinstance(quality, dict):
+        return []
+    result: list[dict[str, Any]] = []
+    for check in quality.get("checks") or []:
+        if not isinstance(check, dict) or str(check.get("status") or "PASS") == "PASS":
+            continue
+        samples = [
+            str(sample)[:_MAX_SUMMARY_SAMPLE_CHARS]
+            for sample in (check.get("samples") or [])[:_MAX_SUMMARY_SAMPLES]
+        ]
+        result.append(
+            {
+                "code": str(check.get("code") or "UNKNOWN"),
+                "status": str(check.get("status") or "WARNING"),
+                "message": str(check.get("message") or "")[:_MAX_SUMMARY_MESSAGE_CHARS],
+                "samples": samples,
+            }
+        )
+        if len(result) >= _MAX_SUMMARY_CHECKS:
+            break
+    return result
+
+
+__all__ = ["build_quality", "compact_checks", "pdf_digit_gate", "xbrl_verify"]

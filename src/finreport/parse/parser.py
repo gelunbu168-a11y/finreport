@@ -14,7 +14,7 @@ from ..read.statements import build_compact_statements
 from ..text_norm import estimate_tokens
 from .html import parse_html
 from .pdf import parse_pdf
-from .quality import build_quality
+from .quality import build_quality, compact_checks
 from .vlm import VlmOcrConfig
 from .xbrl import parse_xbrl
 
@@ -127,7 +127,7 @@ def parse_document(
     ticker: str = "",
     market: str = "",
     fiscal_period: str = "",
-    report_type: str = "",
+    report_type: str | None = None,
     source_url: str | None = None,
     force: bool = False,
     online: bool = False,
@@ -161,6 +161,7 @@ def parse_document(
             "artifact_count": artifact_count,
             "execution_status": "SUCCESS",
             "quality_status": existing.get("quality_status", ""),
+            "quality_checks": compact_checks(existing.get("quality_json")),
             "cached": True,
         }
 
@@ -251,6 +252,7 @@ def parse_document(
         "execution_status": "SUCCESS",
         "cached": False,
         "quality_status": quality["status"],
+        "quality_checks": compact_checks(quality),
         "units": len(units),
         "facts": len(facts),
         "views": len(views),

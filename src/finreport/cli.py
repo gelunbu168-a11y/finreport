@@ -68,6 +68,8 @@ def _has_failure(payload: Any) -> bool:
     if isinstance(payload, dict):
         if payload.get("success") is False:
             return True
+        if payload.get("quality_status") == "FAIL" or payload.get("quality_failed") is True:
+            return True
         for key in ("status", "fetch_status"):
             if payload.get(key) in _FAILURE_STATUSES:
                 return True
@@ -162,12 +164,12 @@ def _execute(args: argparse.Namespace, paths: FinreportPaths) -> Any:
         return download_company(args.ticker, years=_years(args.years), types=args.types or ["annual"], out_root=args.out or None, paths=paths, latest_only=args.latest, force=args.force, include_r_files=args.r_files)
     if args.command == "parse":
         db = FinreportDB(paths.ensure())
-        return parse_document(Path(args.path).expanduser().resolve(), db=db, paths=paths, ticker=args.ticker or "", market=(args.market or "").upper(), fiscal_period=args.period or "", report_type=getattr(args, "report_type", "") or "", force=args.force, online=args.online, llm_route=getattr(args, "llm_route", False), llm_config=_llm(args) if getattr(args, "llm_route", False) else None)
+        return parse_document(Path(args.path).expanduser().resolve(), db=db, paths=paths, ticker=args.ticker or "", market=(args.market or "").upper(), fiscal_period=args.period or "", report_type=getattr(args, "report_type", "") or None, force=args.force, online=args.online, llm_route=getattr(args, "llm_route", False), llm_config=_llm(args) if getattr(args, "llm_route", False) else None)
     if args.command == "ingest":
         source = Path(args.file_or_manifest).expanduser().resolve()
         if source.name == "download_manifest.json":
             return ingest_manifest(source, paths=paths, force=args.force, online=args.online, max_tokens=args.max_tokens, llm_route=args.llm_route, llm_base_url=args.llm_base_url, llm_model=args.llm_model, llm_reasoning_effort=args.llm_reasoning_effort)
-        return ingest_file(source, ticker=args.ticker, market=(args.market or "").upper() or None, fiscal_period=args.period, report_type=getattr(args, "report_type", "") or "annual", paths=paths, force=args.force, online=args.online, max_tokens=args.max_tokens, llm_route=args.llm_route, llm_base_url=args.llm_base_url, llm_model=args.llm_model, llm_reasoning_effort=args.llm_reasoning_effort)
+        return ingest_file(source, ticker=args.ticker, market=(args.market or "").upper() or None, fiscal_period=args.period, report_type=getattr(args, "report_type", "") or None, paths=paths, force=args.force, online=args.online, max_tokens=args.max_tokens, llm_route=args.llm_route, llm_base_url=args.llm_base_url, llm_model=args.llm_model, llm_reasoning_effort=args.llm_reasoning_effort)
     if args.command == "run":
         return run_company(args.ticker, years=_years(args.years), types=args.types, latest_only=args.latest, paths=paths, force=args.force, online=args.online, max_tokens=args.max_tokens, llm_route=args.llm_route, llm_base_url=args.llm_base_url, llm_model=args.llm_model, llm_reasoning_effort=args.llm_reasoning_effort)
     if args.command == "read":

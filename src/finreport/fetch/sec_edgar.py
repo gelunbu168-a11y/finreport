@@ -13,8 +13,11 @@ from typing import Any
 from .http import http_get, sha256_file
 
 # SEC EDGAR 美股下载器：保留主文档、FilingSummary、扩展 taxonomy 与 R 文件。
-DEFAULT_UA = os.environ.get(
-    "SEC_USER_AGENT", "FinancialResearchBot/1.0 (contact@local-research.org)"
+_LEGACY_PLACEHOLDER_UA = "contact@local-research.org"
+_SEC_UA_HINT = (
+    "未配置真实的 SEC_USER_AGENT：请设置包含真实联系方式的 User-Agent，例如 "
+    "SEC_USER_AGENT='MyResearch/1.0 (analyst@your-company.com)'，然后重试 fetch/run。"
+    "占位邮箱（如 contact@local-research.org）不被接受。"
 )
 COMPANY_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik:010d}.json"
@@ -27,8 +30,17 @@ def _log(message: str) -> None:
     print(message, file=sys.stderr)
 
 
-def _sec_get(url: str, ua: str = DEFAULT_UA) -> bytes:
-    """带 SEC 限速的 GET。"""
+def sec_user_agent() -> str:
+    """读取用户声明的 SEC User-Agent；未配置真实信息时拒绝发请求。"""
+    ua = os.environ.get("SEC_USER_AGENT", "").strip()
+    if not ua or _LEGACY_PLACEHOLDER_UA in ua.lower():
+        raise ValueError(_SEC_UA_HINT)
+    return ua
+
+
+def _sec_get(url: str) -> bytes:
+    """带 SEC 限速的 GET；每次请求前校验声明的 User-Agent。"""
+    ua = sec_user_agent()
     payload = http_get(url, ua=ua)
     time.sleep(0.15)
     return payload
@@ -65,7 +77,7 @@ def _locate_cached(out_root: str, primary_document: str) -> str | None:
 def _download_taxonomy(base: str, raw_dir: str) -> tuple[list[str], list[dict[str, Any]]]:
     """下载公司扩展 taxonomy，失败逐项记录且不掩盖主文档结果。"""
     try:
-        index = json.loads(_sec_get(f"{base}/index.json", ua=DEFAULT_UA))
+        index = json.loads(_sec_get(f"{base}/index.json"))
         entries = index["directory"]["item"]
     except Exception as exc:
         return [], [{"file": "index.json", "error": str(exc)}]
@@ -80,7 +92,7 @@ def _download_taxonomy(base: str, raw_dir: str) -> tuple[list[str], list[dict[st
         if not os.path.exists(local):
             try:
                 with open(local, "wb") as stream:
-                    stream.write(_sec_get(f"{base}/{name}", ua=DEFAULT_UA))
+                    stream.write(_sec_get(f"{base}/{name}"))
             except Exception as exc:
                 errors.append({"file": name, "error": str(exc)})
                 continue
@@ -118,7 +130,7 @@ class SECFiling:
 
 def ticker_to_cik(ticker: str) -> int | None:
     """从 SEC 官方 ticker 列表查找 CIK。"""
-    payload = json.loads(_sec_get(COMPANY_TICKERS_URL, ua=DEFAULT_UA))
+    payload = json.loads(_sec_get(COMPANY_TICKERS_URL))
     for value in payload.values():
         if str(value.get("ticker", "")).upper() == ticker.upper():
             return int(value["cik_str"])
@@ -127,7 +139,7 @@ def ticker_to_cik(ticker: str) -> int | None:
 
 def fetch_submissions(cik: int) -> list[SECFiling]:
     """拉取公司最近年度/季度申报。"""
-    payload = json.loads(_sec_get(SUBMISSIONS_URL.format(cik=cik), ua=DEFAULT_UA))
+    payload = json.loads(_sec_get(SUBMISSIONS_URL.format(cik=cik)))
     recent = payload["filings"]["recent"]
     report_dates = recent.get("reportDate") or [""] * len(recent["form"])
     filings: list[SECFiling] = []
@@ -185,7 +197,7 @@ def download_filing(
         status = "cached"
         _log(f"  [主文档] {filing.primary_document} (cached)")
     else:
-        main_bytes = _sec_get(main_url, ua=DEFAULT_UA)
+        main_bytes = _sec_get(main_url)
         fiscal_year, fiscal_period = _fiscal_focus(main_bytes, filing.report_date)
         period_name = _period_name(filing.form, fiscal_year, fiscal_period)
         status = "downloaded"
@@ -202,7 +214,7 @@ def download_filing(
     summary_url = f"{base}/FilingSummary.xml"
     summary_path = os.path.join(raw_dir, "FilingSummary.xml")
     if not os.path.exists(summary_path):
-        summary_bytes = _sec_get(summary_url, ua=DEFAULT_UA)
+        summary_bytes = _sec_get(summary_url)
         with open(summary_path, "wb") as stream:
             stream.write(summary_bytes)
         _log("  [FilingSummary] downloaded")
@@ -231,7 +243,7 @@ def download_filing(
             if not os.path.exists(local):
                 try:
                     with open(local, "wb") as stream:
-                        stream.write(_sec_get(f"{base}/{html_file}", ua=DEFAULT_UA))
+                        stream.write(_sec_get(f"{base}/{html_file}"))
                 except Exception as exc:
                     _log(f"  [R] {html_file} 下载失败: {exc}")
                     r_errors.append({"r_file": html_file, "error": str(exc)})
@@ -357,5 +369,6 @@ __all__ = [
     "download_filing",
     "fetch_submissions",
     "filter_filings",
+    "sec_user_agent",
     "ticker_to_cik",
 ]

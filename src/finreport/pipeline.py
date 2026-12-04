@@ -21,7 +21,9 @@ def _summary(brief: Any, parsed: dict[str, Any]) -> dict[str, Any]:
     payload = {
         "doc_id": parsed["doc_id"],
         "source_format": parsed["source_format"],
+        "success": True,
         "quality_status": parsed.get("quality_status", ""),
+        "quality_checks": parsed.get("quality_checks") or [],
         "brief_tokens": brief.est_tokens,
         "alerts_count": len(brief.alerts),
         "compression": brief.compression,
@@ -42,13 +44,51 @@ def _llm_config(
     return LlmRouteConfig.from_env(base_url, None, model, reasoning_effort)
 
 
+def _quality_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """汇总逐条质量门禁；不把质量失败伪装成下载失败。"""
+    statuses = {
+        str(item.get("quality_status") or "PASS")
+        for item in items
+        if item.get("status") == "ingested"
+    }
+    status = "FAIL" if "FAIL" in statuses else "WARNING" if "WARNING" in statuses else "PASS"
+    checks: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for item in items:
+        for check in item.get("quality_checks") or []:
+            key = (check.get("code"), check.get("status"), check.get("message"))
+            if key in seen:
+                continue
+            seen.add(key)
+            checks.append(check)
+            if len(checks) >= 8:
+                break
+        if len(checks) >= 8:
+            break
+    return {
+        "quality_status": status,
+        "quality_failed": status == "FAIL",
+        "quality_failure_count": sum(
+            1
+            for item in items
+            if item.get("status") == "ingested" and item.get("quality_status") == "FAIL"
+        ),
+        "quality_warning_count": sum(
+            1
+            for item in items
+            if item.get("status") == "ingested" and item.get("quality_status") == "WARNING"
+        ),
+        "quality_checks": checks,
+    }
+
+
 def ingest_file(
     path: str | Path,
     *,
     ticker: str | None = None,
     market: str | None = None,
     fiscal_period: str | None = None,
-    report_type: str = "annual",
+    report_type: str | None = None,
     source_url: str | None = None,
     paths: FinreportPaths | None = None,
     force: bool = False,
@@ -196,6 +236,7 @@ def ingest_manifest(
         "missing_count": missing_count,
         "failed_count": failed_count,
         "success": bool(items) and missing_count == 0 and failed_count == 0,
+        **_quality_summary(items),
         "items": items,
     }
 
@@ -243,6 +284,16 @@ def run_company(
         "market": fetched["market"],
         "manifest_path": fetched["manifest_path"],
         "success": bool(ingested.get("success")),
+        **{
+            key: ingested.get(key)
+            for key in (
+                "quality_status",
+                "quality_failed",
+                "quality_failure_count",
+                "quality_warning_count",
+                "quality_checks",
+            )
+        },
         "ingested": ingested,
     }
 

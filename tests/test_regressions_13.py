@@ -90,8 +90,11 @@ def test_pdf_page_state_does_not_leak(tmp_path: Path) -> None:
     assert units[1]["is_ocr_placeholder"] == 1
 
 
-def test_sec_manifest_has_relative_path_and_no_default_r_files(tmp_path: Path) -> None:
+def test_sec_manifest_has_relative_path_and_no_default_r_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """SEC manifest 写入 period/raw 相对路径，R 文件默认不下载。"""
+    monkeypatch.setenv("SEC_USER_AGENT", "UnitTestResearch/1.0 (ci@finreport-tests.invalid)")
     root = tmp_path / "sec"
     raw = root / "FY2024_10K" / "raw"
     raw.mkdir(parents=True)
