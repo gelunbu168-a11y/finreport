@@ -7,6 +7,7 @@ import pymupdf
 
 from finreport.parse.pdf import open_pdf_repaired, parse_pdf
 from finreport.parse.quality import build_quality, pdf_digit_gate, xbrl_verify
+from finreport.paths import FinreportPaths
 
 # Task 3 PDF：字体修复、结构化表格直通、数字门禁与扫描页显式告警。
 
@@ -48,6 +49,25 @@ def test_open_and_parse_pdf(tmp_path: Path, monkeypatch: Any) -> None:
         result["diagnostics"], page_digits=result["page_digits"], units=result["units"]
     )
     assert quality["status"] in {"PASS", "WARNING"}
+
+
+def test_table_cache_preserves_result(tmp_path: Path, monkeypatch: Any) -> None:
+    """表格缓存命中不重复布局分析，也不改变解析结果。"""
+    source = tmp_path / "sample.pdf"
+    _make_pdf(source)
+    calls: list[int] = []
+
+    def fake_tables(page: Any, page_number: int, unit: str) -> list[dict[str, Any]]:
+        calls.append(page_number)
+        return [{"page": page_number, "unit": unit, "headers": ["Item"], "rows": [["100"]]}]
+
+    monkeypatch.setattr("finreport.parse.pdf._tables_for_page", fake_tables)
+    paths = FinreportPaths(tmp_path / "home")
+    first = parse_pdf(source, paths=paths, file_hash="cache-hash")
+    second = parse_pdf(source, paths=paths, file_hash="cache-hash")
+    assert calls == [1]
+    assert first["units"] == second["units"]
+    assert list(paths.table_cache.glob("*.json"))
 
 
 def test_digit_gate_detects_missing_number() -> None:

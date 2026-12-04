@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import tempfile
@@ -23,6 +24,37 @@ from .vlm import VlmOcrConfig, load_cached_vlm_page, parse_vlm_tables
 
 _MAX_PDF_SIZE = 200 * 1024 * 1024
 _DIGIT_RE = re.compile(r"\d[\d,.]*")
+# 布局分析（find_tables 的 ONNX 通道）是 PDF 解析热点；缓存最终表格结果，不改变提取规则。
+_TABLE_CACHE_VERSION = f"1|{getattr(pymupdf, 'VersionBind', 'unknown')}"
+
+
+def _load_table_cache(paths: FinreportPaths, file_hash: str) -> tuple[dict[str, Any], Path]:
+    """读取按内容哈希隔离的表格缓存；版本不符时从头计算。"""
+    target = paths.table_cache / f"{file_hash[:16]}.json"
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, target
+    if payload.get("version") != _TABLE_CACHE_VERSION or not isinstance(
+        payload.get("pages"), dict
+    ):
+        return {}, target
+    return payload["pages"], target
+
+
+def _save_table_cache(target: Path, pages: dict[str, Any]) -> None:
+    """原子写回表格缓存。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(".json.tmp")
+    temporary.write_text(
+        json.dumps(
+            {"version": _TABLE_CACHE_VERSION, "pages": pages},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ),
+        encoding="utf-8",
+    )
+    temporary.replace(target)
 
 
 def _has_cmap(buffer: bytes) -> bool:
@@ -244,6 +276,9 @@ def parse_pdf(
     raw_texts: dict[int, str] = {}
     skipped_pages: set[int] = set()
     units: list[dict[str, Any]] = []
+    cache_paths = paths if isinstance(paths, FinreportPaths) else FinreportPaths(paths)
+    cached_tables, cache_target = _load_table_cache(cache_paths, file_hash)
+    cache_dirty = False
 
     for index in range(document.page_count):
         page_number = index + 1
@@ -264,18 +299,24 @@ def parse_pdf(
             or "表" in page_text
         )
         if not skip_page and likely_table:
-            try:
-                tables = _tables_for_page(
-                    page, page_number, extract_unit_declaration(page_text[:1200]) or ""
-                )
-            except Exception as exc:  # noqa: BLE001
-                diagnostics.append(
-                    {
-                        "code": "PDF-TABLE-001",
-                        "status": "WARNING",
-                        "message": f"p{page_number}: {type(exc).__name__}",
-                    }
-                )
+            cache_key = str(page_number)
+            if cache_key in cached_tables:
+                tables = cached_tables[cache_key]
+            else:
+                try:
+                    tables = _tables_for_page(
+                        page, page_number, extract_unit_declaration(page_text[:1200]) or ""
+                    )
+                    cached_tables[cache_key] = tables
+                    cache_dirty = True
+                except Exception as exc:  # noqa: BLE001
+                    diagnostics.append(
+                        {
+                            "code": "PDF-TABLE-001",
+                            "status": "WARNING",
+                            "message": f"p{page_number}: {type(exc).__name__}",
+                        }
+                    )
         if vlm is not None:
             cached = load_cached_vlm_page(paths, file_hash, page_number, vlm)
             if cached is not None and cached.ok:
@@ -334,6 +375,8 @@ def parse_pdf(
             )
     toc = _toc_entries(document, document.page_count)
     document.close()
+    if cache_dirty:
+        _save_table_cache(cache_target, cached_tables)
     return {"units": units, "toc": toc, "diagnostics": diagnostics, "page_digits": digits}
 
 

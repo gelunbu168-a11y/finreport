@@ -67,6 +67,11 @@ class FinreportPaths:
         """LLM 路由与分类本地缓存目录。"""
         return self.store / "llm_cache"
 
+    @property
+    def table_cache(self) -> Path:
+        """PDF 表格识别（布局分析）结果缓存目录。"""
+        return self.store / "table_cache"
+
     def llm_cache_path(self, cache_key: str) -> Path:
         """按缓存键前两位分桶，返回原子缓存文件。"""
         key = _safe(cache_key)
@@ -97,6 +102,7 @@ class FinreportPaths:
             self.arelle_cache,
             self.packs,
             self.llm_cache,
+            self.table_cache,
         ):
             directory.mkdir(parents=True, exist_ok=True)
         return self

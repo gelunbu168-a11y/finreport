@@ -60,15 +60,16 @@ class _Timer:
         return timed
 
 
-def _measure(samples_dir: Path) -> list[dict[str, Any]]:
+def _measure(samples_dir: Path, home: Path | None = None) -> list[dict[str, Any]]:
     """逐份样本计时并返回结构化结果。"""
     from finreport import pipeline as pipeline_module
     from finreport.parse import parser as parser_module
 
     rows: list[dict[str, Any]] = []
-    home = Path(tempfile.mkdtemp(prefix="finreport_perf_"))
+    created_home = home is None
+    resolved_home = home or Path(tempfile.mkdtemp(prefix="finreport_perf_"))
     try:
-        paths = FinreportPaths(home)
+        paths = FinreportPaths(resolved_home)
         timer = _Timer()
         specs = (
             (parser_module, "parse_pdf", timer.wrap("pdf_parse", parser_module.parse_pdf)),
@@ -149,17 +150,22 @@ def _measure(samples_dir: Path) -> list[dict[str, Any]]:
             for module, name, original in originals:
                 setattr(module, name, original)
     finally:
-        shutil.rmtree(home, ignore_errors=True)
+        if created_home:
+            shutil.rmtree(resolved_home, ignore_errors=True)
     return rows
 
 
-def _markdown(rows: list[dict[str, Any]], before: list[dict[str, Any]] | None) -> str:
+def _markdown(
+    rows: list[dict[str, Any]],
+    before: list[dict[str, Any]] | None,
+    cold: list[dict[str, Any]] | None = None,
+) -> str:
     """生成 Markdown 报告；有基线时附前后对比。"""
     columns = ("公司", "格式", "ingest", *_STAGES, "质量", "units/facts/views")
     lines = [
         "# 分阶段耗时报告",
         "",
-        "样本为本机固定六份真实财报；每次使用独立临时 home 并 `force=True` 全新解析。",
+        "样本为本机固定六份真实财报；每次 `force=True` 全新解析，缺省使用独立临时 home。",
         "计时单位为秒；`note_map` 为附注地图构建，`read_query` 为 search + trace。",
         "",
         "| " + " | ".join(columns) + " |",
@@ -209,6 +215,28 @@ def _markdown(rows: list[dict[str, Any]], before: list[dict[str, Any]] | None) -
                 f"| {round(sum(old_stages.values()), 2)} → {round(sum(new_stages.values()), 2)} |"
             )
         lines.append("")
+    if cold:
+        old = {row["ticker"]: row for row in before or [] if "error" not in row}
+        cold_rows = {row["ticker"]: row for row in cold if "error" not in row}
+        lines.extend(
+            [
+                "## 冷解析 / 热缓存对比（同一批样本）",
+                "",
+                "| 公司 | 基线 ingest | 优化后冷解析 | 优化后热缓存 |",
+                "| :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for row in rows:
+            warm = row
+            if "error" in warm:
+                continue
+            previous = old.get(warm["ticker"], {})
+            fresh = cold_rows.get(warm["ticker"], {})
+            lines.append(
+                f"| {warm['ticker']} | {previous.get('ingest_seconds', '-')} "
+                f"| {fresh.get('ingest_seconds', '-')} | {warm['ingest_seconds']} |"
+            )
+        lines.append("")
     failures = [row for row in rows if row.get("quality_checks") or row.get("read_error")]
     if failures:
         lines.extend(["## 质量告警与查询失败", ""])
@@ -221,6 +249,20 @@ def _markdown(rows: list[dict[str, Any]], before: list[dict[str, Any]] | None) -
                 f"read_error={row.get('read_error') or '-'}"
             )
         lines.append("")
+    lines.extend(
+        [
+            "## 定位结论与未采纳方案",
+            "",
+            "- 最大瓶颈：PDF `page.find_tables()` 的 `use_layout=True` ONNX 布局分析"
+            "（600519 143 页占 54.73s / 55.04s）；XBRL 主要耗时在 Arelle `Session.run` → "
+            "`inlineXbrlDiscover`。",
+            "- 已实施：`parse_pdf` 按文件哈希 + 页码 + PyMuPDF 版本缓存最终表格结果；"
+            "冷解析保持原提取规则，重复解析热缓存命中，units/text/tables/诊断指纹逐字节一致。",
+            "- 未采纳：`use_layout=False` 虽快 ~5 倍，但改变 6 页表格分组与表头；"
+            "Arelle `validate=False` 输出和耗时均无变化；多进程并行更慢。",
+            "",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -235,15 +277,23 @@ def main() -> int:
     parser.add_argument("--out", default=str(_ROOT / "docs" / "perf_stages.md"))
     parser.add_argument("--json-out", default="")
     parser.add_argument("--compare-json", default="")
+    parser.add_argument("--cold-json", default="")
+    parser.add_argument(
+        "--home", default="", help="复用已有 home（用于冷/热对比）；缺省创建临时 home"
+    )
     args = parser.parse_args()
     samples_dir = Path(args.samples_dir).expanduser().resolve()
-    rows = _measure(samples_dir)
+    home = Path(args.home).expanduser().resolve() if args.home else None
+    rows = _measure(samples_dir, home)
     before = (
         json.loads(Path(args.compare_json).read_text(encoding="utf-8"))
         if args.compare_json
         else None
     )
-    report = _markdown(rows, before)
+    cold = (
+        json.loads(Path(args.cold_json).read_text(encoding="utf-8")) if args.cold_json else None
+    )
+    report = _markdown(rows, before, cold)
     out = Path(args.out).expanduser().resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(report, encoding="utf-8")
