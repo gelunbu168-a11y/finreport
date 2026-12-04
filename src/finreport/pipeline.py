@@ -1,0 +1,192 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from .db import FinreportDB
+from .fetch import download_company
+from .fetch.ticker import detect_market
+from .llm_router import LlmRouteConfig, classify_document_sections
+from .parse import parse_document
+from .paths import FinreportPaths
+from .read.brief import build_brief
+from .read.note_map import build_note_map
+
+# 极薄串联管道：只编排 parse → note_map → brief，不承载业务逻辑。
+
+
+def _summary(brief: Any, parsed: dict[str, Any]) -> dict[str, Any]:
+    """生成 ≤4 KB 的入库摘要。"""
+    payload = {
+        "doc_id": parsed["doc_id"],
+        "source_format": parsed["source_format"],
+        "quality_status": parsed.get("quality_status", ""),
+        "brief_tokens": brief.est_tokens,
+        "alerts_count": len(brief.alerts),
+        "compression": brief.compression,
+        "brief_path": brief.brief_path,
+        "warnings": brief.warnings[:3],
+    }
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    if len(raw.encode("utf-8")) > 4096:
+        payload["warnings"] = ["摘要超限已截断"]
+        payload["compression"] = {}
+    return payload
+
+
+def _llm_config(
+    base_url: str | None, model: str | None, reasoning_effort: str | None
+) -> LlmRouteConfig:
+    """按环境变量或显式参数构造 LLM 配置。"""
+    return LlmRouteConfig.from_env(base_url, None, model, reasoning_effort)
+
+
+def ingest_file(
+    path: str | Path,
+    *,
+    ticker: str | None = None,
+    market: str | None = None,
+    fiscal_period: str | None = None,
+    report_type: str = "annual",
+    source_url: str | None = None,
+    paths: FinreportPaths | None = None,
+    force: bool = False,
+    online: bool = False,
+    max_tokens: int = 6000,
+    llm_route: bool = False,
+    llm_base_url: str | None = None,
+    llm_model: str | None = None,
+    llm_reasoning_effort: str | None = None,
+) -> dict[str, Any]:
+    """单文件入库：parse → note_map → 可选 LLM 分类 → brief。"""
+    resolved = paths or FinreportPaths()
+    resolved.ensure()
+    source = Path(path).expanduser().resolve()
+    db = FinreportDB(resolved)
+    parsed = parse_document(
+        source,
+        db=db,
+        paths=resolved,
+        ticker=ticker or "",
+        market=market or "",
+        fiscal_period=fiscal_period or "",
+        report_type=report_type,
+        source_url=source_url,
+        force=force,
+        online=online,
+        llm_route=llm_route,
+        llm_config=_llm_config(llm_base_url, llm_model, llm_reasoning_effort)
+        if llm_route
+        else None,
+    )
+    build_note_map(db, parsed["doc_id"])
+    if llm_route:
+        config = _llm_config(llm_base_url, llm_model, llm_reasoning_effort)
+        parsed["classification"] = classify_document_sections(
+            db, parsed["doc_id"], config=config, paths=resolved
+        )
+    brief = build_brief(db, parsed["doc_id"], max_tokens=max_tokens, paths=resolved)
+    return _summary(brief, parsed)
+
+
+def ingest_manifest(
+    manifest_path: str | Path,
+    *,
+    paths: FinreportPaths | None = None,
+    force: bool = False,
+    online: bool = False,
+    max_tokens: int = 6000,
+    llm_route: bool = False,
+    llm_base_url: str | None = None,
+    llm_model: str | None = None,
+    llm_reasoning_effort: str | None = None,
+) -> dict[str, Any]:
+    """批量入库 fetch 产出的 download_manifest.json。"""
+    manifest_file = Path(manifest_path).expanduser().resolve()
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    ticker = str(manifest.get("ticker") or "")
+    market = str(manifest.get("market") or "")
+    if not market and ticker:
+        market = detect_market(ticker)
+    items: list[dict[str, Any]] = []
+    raw_items = manifest.get("items") or {}
+    entries = raw_items.values() if isinstance(raw_items, dict) else raw_items
+    for entry in entries:
+        item = dict(entry or {})
+        filename = str(item.get("file") or "")
+        if not filename:
+            continue
+        source = manifest_file.parent / "raw" / filename
+        if not source.exists():
+            source = manifest_file.parent / filename
+        if not source.exists():
+            items.append({"file": filename, "status": "missing"})
+            continue
+        summary = ingest_file(
+            source,
+            ticker=ticker,
+            market=market,
+            fiscal_period=str(item.get("fiscal_period") or ""),
+            report_type=str(item.get("type") or "annual"),
+            source_url=str(item.get("source_url") or "") or None,
+            paths=paths,
+            force=force,
+            online=online,
+            max_tokens=max_tokens,
+            llm_route=llm_route,
+            llm_base_url=llm_base_url,
+            llm_model=llm_model,
+            llm_reasoning_effort=llm_reasoning_effort,
+        )
+        summary["status"] = item.get("status", "ingested")
+        items.append(summary)
+    return {"ticker": ticker, "market": market, "count": len(items), "items": items}
+
+
+def run_company(
+    ticker: str,
+    *,
+    years: set[int] | None = None,
+    types: list[str] | None = None,
+    latest_only: bool = False,
+    paths: FinreportPaths | None = None,
+    force: bool = False,
+    online: bool = False,
+    max_tokens: int = 6000,
+    llm_route: bool = False,
+    llm_base_url: str | None = None,
+    llm_model: str | None = None,
+    llm_reasoning_effort: str | None = None,
+) -> dict[str, Any]:
+    """一键下载并入库。"""
+    resolved = paths or FinreportPaths()
+    resolved.ensure()
+    fetched = download_company(
+        ticker,
+        years=years,
+        types=types,
+        out_root=resolved.downloads,
+        latest_only=latest_only,
+        force=force,
+    )
+    ingested = ingest_manifest(
+        fetched["manifest_path"],
+        paths=resolved,
+        force=force,
+        online=online,
+        max_tokens=max_tokens,
+        llm_route=llm_route,
+        llm_base_url=llm_base_url,
+        llm_model=llm_model,
+        llm_reasoning_effort=llm_reasoning_effort,
+    )
+    return {
+        "ticker": fetched["ticker"],
+        "market": fetched["market"],
+        "manifest_path": fetched["manifest_path"],
+        "ingested": ingested,
+    }
+
+
+__all__ = ["ingest_file", "ingest_manifest", "run_company"]

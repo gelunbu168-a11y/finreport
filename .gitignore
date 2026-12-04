@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# 测试与工具缓存
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# 运行期产物：可再生成的下载件、原始文件、库文件与缓存
+store/
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# 本地环境与凭据（绝不提交）
+.env
+.env.*
+*.pem
+*.key
+*_token
+
+# 系统与编辑器
+.DS_Store
+.idea/
+.vscode/
