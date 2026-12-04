@@ -108,7 +108,20 @@ def main(argv: list[str] | None = None) -> int:
         "secret_leak": leaked,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 1 if leaked else 0
+    failures: list[str] = []
+    if leaked:
+        failures.append("secret_leak")
+    if report["map_count"] == 0:
+        failures.append("empty_map")
+    if report["section_tokens"] == 0:
+        failures.append("empty_section")
+    if failures:
+        print(
+            json.dumps({"status": "FAIL", "failures": failures}, ensure_ascii=False),
+            file=sys.stderr,
+        )
+        return 1
+    return 0
 
 
 __all__: list[str] = []

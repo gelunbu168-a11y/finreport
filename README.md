@@ -60,13 +60,14 @@ finreport read section MSFT --period FY2025 --category revenue_segment --max-tok
 
 SEC 的 R 报表默认不再下载（当前流程不消费它们）；确实需要时显式加 `finreport fetch MSFT --years 2025 --r-files`。`fetch` / `run` 不指定 `--out` 时按 `store/downloads/<市场>/<公司>/` 隔离，默认路径示例为 `store/downloads/US/MSFT/download_manifest.json`；旧版扁平 `store/downloads/download_manifest.json` 不再被读取。
 
-## 版本变化与迁移（parser 1.1.1）
+## 版本变化与迁移（parser 1.1.2 / LLM prompt 1.1.0）
 
 - 数据库不需要无条件删除：`notes` 缺失的新字段会在打开时幂等补齐，parser 版本变化会让旧文档自动走重新解析。只有确认库内数据不可信时才删除 `store/finreport.db`、`store/finreport.db-wal`、`store/finreport.db-shm`。
 - 需要重新下载时，只删除受影响公司的 `store/downloads/<市场>/<公司>/` 子目录；**不要清空整个 `downloads/`**，其它公司已下载的文件可以继续复用。
 - `download_manifest.json` 的每个 item 必须带 `path`，值为相对 manifest 所在目录的路径：SEC 是 `<期间>/raw/<文件名>`，巨潮/港交所是 `raw/<文件名>`。旧扁平清单缺少 `path`，需要对这些公司重新 `fetch` / `run`，不提供兼容兜底。
 - 强制重解析会同时清空并按新 units 重建 `notes`/`refs`，不要再依赖旧的附注 ID 与引用编号。ZIP 输入的主报告按内容选择，XSD/linkbase 附件落到主 HTML 同目录供 Arelle 读取，原始 ZIP 单独留档。
 - 手动 `parse` / 单文件 `ingest` 可用 `--report-type annual|quarterly` 指定报告类型；未指定时不会把已有文档的季度类型覆盖成年度。
+- LLM Prompt 升至 1.1.0：分类输出明确要求 `unit_start/unit_end/title/category/importance/summary` 且按连续区间合并；iXBRL role 路由放开非标 role 候选，骨架按行数限流。旧 LLM 缓存自动失效。`scripts/verify_llm_classify.py` 在语义地图或分段为空时返回 1，不再假绿。
 
 **退出码**：`fetch` / `ingest` / `run` 的结果中任何 item 出现 `status` 为 `missing`、`failed`、`invalid_pdf` 或 `downloaded_with_errors`，或嵌套 `fetch_status` 命中这些状态，或顶层 `success=false`，CLI 返回 **1**（即使部分成功）；全部成功才返回 0。`ingest` / `run` 的 JSON 额外包含 `ingested_count`、`missing_count`、`failed_count`、`success`，其中 `failed_count` 已包含下载阶段标记错误的条目。缓存命中会补写 ticker / 市场 / 期间并返回 `quality_status`，`artifact_count` 统一为落库的 unit + fact + view 数量。
 

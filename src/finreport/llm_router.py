@@ -14,7 +14,7 @@ from .text_norm import truncate_to_tokens
 
 # LLM 只做分类/路由/页段定位；数字、期间与区间边界均由确定性代码校验。
 
-LLM_ROUTER_PROMPT_VERSION = "1.0.0"
+LLM_ROUTER_PROMPT_VERSION = "1.1.0"
 SECTION_CATEGORIES = (
     "income_statement", "balance_sheet", "cashflow_statement", "equity_statement",
     "financial_summary", "mdna_overview", "revenue_segment", "operating_kpi",
@@ -191,8 +191,11 @@ def route_xbrl_roles(
     return selected, warnings
 
 
+_SKELETON_MAX_LINES = 400
+
+
 def _skeleton(db: FinreportDB, doc_id: str) -> str:
-    """确定性浓缩全书骨架，控制单次输入上限。"""
+    """确定性浓缩全书骨架，行数与 Token 双层限流。"""
     doc = db.get_document(doc_id) or {}
     units = db.list_units(doc_id)
     lines: list[str] = []
@@ -201,6 +204,8 @@ def _skeleton(db: FinreportDB, doc_id: str) -> str:
             if note.get("kind") == "toc":
                 lines.append(f"TOC|p{note.get('page_start')}|{str(note.get('title') or '')[:60]}")
         for unit in units:
+            if len(lines) >= _SKELETON_MAX_LINES:
+                break
             tables = unit.get("tables_json") or []
             text = " ".join(str(unit.get("text") or "").split())[:70]
             lines.append(
@@ -209,11 +214,17 @@ def _skeleton(db: FinreportDB, doc_id: str) -> str:
             )
     else:
         for unit in units:
-            text = " ".join(str(unit.get("text") or "").split())[:80]
-            if len(text) <= 120 or any(
-                token in text.upper() for token in ("ITEM", "NOTE", "PART", "CONSOLIDATED", "附注")
+            if len(lines) >= _SKELETON_MAX_LINES:
+                break
+            raw_text = " ".join(str(unit.get("text") or "").split())
+            if len(raw_text) > 120 and not any(
+                token in raw_text.upper()
+                for token in ("ITEM", "NOTE", "PART", "CONSOLIDATED", "附注")
             ):
-                lines.append(f"u{unit.get('unit_index')}|tok:{unit.get('est_tokens')}|{text}")
+                continue
+            lines.append(
+                f"u{unit.get('unit_index')}|tok:{unit.get('est_tokens')}|{raw_text[:80]}"
+            )
     skeleton = "\n".join(lines)
     return truncate_to_tokens(skeleton, 12000)[0]
 
@@ -236,7 +247,22 @@ def classify_document_sections(
         "task": "classify_document_sections",
         "categories": SECTION_CATEGORIES,
         "importance": sorted(_IMPORTANCE),
-        "rule": "每块 1-5 页或 500-2500 tokens；套话标 boilerplate；只输出 JSON 数组。",
+        "output_schema": {
+            "type": "array",
+            "items": {
+                "unit_start": "int, 起始 unit_index（含）",
+                "unit_end": "int, 结束 unit_index（含）",
+                "title": "string, 区块标题",
+                "category": f"enum: {', '.join(SECTION_CATEGORIES)}",
+                "importance": f"enum: {', '.join(sorted(_IMPORTANCE))}",
+                "summary": "string, 一句话摘要",
+            },
+        },
+        "rule": (
+            "只输出严格 JSON 数组，不要 id/page 等其它字段；必须按连续区间合并相邻 unit，"
+            "每块 1-5 页或 500-2500 tokens，全书控制在 25-40 块；"
+            "unit_start/unit_end 来自骨架里的 u 编号，不得发明内容；套话标 boilerplate。"
+        ),
         "skeleton": skeleton,
     }
     raw = _ask(config, payload, paths, "classify_document_sections", doc_id, skeleton, transport)
@@ -277,7 +303,11 @@ def classify_document_sections(
         "count": len(entries),
         "categories": sorted({str(item["category"]) for item in entries}),
         "boilerplate_pages": sum(
-            1 for item in entries if item["importance"] == "boilerplate"
+            max(0, int(item["page_end"]) - int(item["page_start"]) + 1)
+            if item["importance"] == "boilerplate" and item.get("page_start") and item.get("page_end")
+            else 1
+            for item in entries
+            if item["importance"] == "boilerplate"
         ),
         "warnings": warnings,
         "entries": entries,

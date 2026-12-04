@@ -20,7 +20,7 @@ from .xbrl import parse_xbrl
 
 # 唯一公开解析入口：哈希存证 → 格式分派 → 质量门禁 → 单库事务写入。
 
-PARSER_VERSION = "1.1.1"
+PARSER_VERSION = "1.1.2"
 _CONTRACT_VERSION = "1.0.0"
 _COMPANION_SUFFIXES = (".xsd", "_cal.xml", "_def.xml", "_lab.xml", "_pre.xml")
 

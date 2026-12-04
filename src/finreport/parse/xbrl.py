@@ -24,6 +24,7 @@ _BALANCE = ("balancesheet", "balance sheet", "financialposition", "financial pos
 _INCOME = ("income", "operations", "profit", "earnings", "loss", "利润", "損益", "损益", "收益")
 _ANY_STATEMENT = ("statement", "balancesheet", "financial position", "资产负债表", "利润表", "損益表", "现金流量")
 _HINTS = {"cash_flow_statement": ("netcashprovidedbyusedinoperatingactivities",), "balance_sheet": ("assets", "liabilities", "stockholdersequity"), "income_statement": ("netincomeloss", "profitloss", "revenues")}
+_ROLE_CANDIDATE_LIMIT = 60
 
 def _fact_offsets(raw: bytes) -> tuple[dict[str, int], list[int]]:
     """expat 记录事实元素起始字节位置。"""
@@ -234,17 +235,19 @@ def _role_candidates(model: Any, facts: list[dict[str, Any]]) -> list[dict[str, 
         by_concept.setdefault(str(fact.get("concept") or ""), []).append({"period": period})
     rel_set = model.relationshipSet(XbrlConst.parentChild)
     candidates: list[dict[str, Any]] = []
-    for role, rels in _group_roles(rel_set.modelRelationships):
+    grouped = _group_roles(rel_set.modelRelationships)
+    for role, rels in grouped.items():
         qnames = {str(getattr(getattr(rel, "toModelObject", None), "qname", "")) for rel in rels if getattr(rel, "toModelObject", None) is not None}
-        key = _classify_role(role, {name.split(":")[-1].lower() for name in qnames})
-        if key is None:
-            continue
+        concepts = {name.split(":")[-1].lower() for name in qnames}
+        key = _classify_role(role, concepts) or "other"
         candidates.append({
             "id": f"R{len(candidates) + 1}", "role": role, "title": role.rstrip("/").rsplit("/", 1)[-1],
+            "rule_key": key,
             "row_count": len(rels), "period_type": _role_period_type(key, qnames, by_concept),
             "sample_concepts": sorted(name.split(":")[-1] for name in qnames)[:10],
         })
-    return candidates
+    candidates.sort(key=lambda item: (-int(item["row_count"]), str(item["role"])))
+    return candidates[:_ROLE_CANDIDATE_LIMIT]
 
 def _group_roles(relationships: Any) -> dict[str, list[Any]]:
     """按 role 聚合 Presentation 关系。"""
@@ -291,9 +294,19 @@ def _build_views(model: Any, facts: list[dict[str, Any]], warnings: list[dict[st
         }
         concepts = {name.split(":")[-1].lower() for name in qnames}
         key = _classify_role(role, concepts)
-        if key is None:
+        llm_key = next(
+            (
+                statement
+                for statement, selected_role in (selected_roles or {}).items()
+                if selected_role == role
+            ),
+            "",
+        )
+        if llm_key:
+            key = llm_key
+        elif key is None:
             continue
-        if selected_roles and selected_roles.get(key) and selected_roles[key] != role:
+        if selected_roles and not llm_key and selected_roles.get(key) and selected_roles[key] != role:
             continue
         period_type = _role_period_type(key, qnames, by_concept)
         expected = "instant" if key == "balance_sheet" else "duration"
