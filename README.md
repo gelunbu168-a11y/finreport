@@ -19,15 +19,17 @@ src/finreport/
 
 ## 安装
 
-要求 Python 3.12。
+要求 Python 3.12+。
 
 ```bash
-git clone https://github.com/<your-name>/finreport.git
+git clone https://github.com/gelunbu168-a11y/finreport.git
 cd finreport
-python3.12 -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
-pip install --no-build-isolation -e .
+pip install -e ".[dev]"
 ```
+
+`[dev]` 额外装 `pytest` 与 `ruff`；只要运行不带 dev 即可（`pip install -e .`）。
 
 ## CLI
 

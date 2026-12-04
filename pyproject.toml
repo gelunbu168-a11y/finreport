@@ -6,16 +6,20 @@ build-backend = "setuptools.build_meta"
 name = "finreport"
 version = "1.0.0"
 description = "三市场财报一体化工具：fetch / parse / read 与极薄串联管道"
-requires-python = ">=3.12,<3.13"
+requires-python = ">=3.12"
 dependencies = [
-    "pydantic>=2",
     "pymupdf>=2",
-    "pdfplumber>=0.11",
     "lxml>=5",
     "arelle-release>=2.41",
-    "pyyaml>=6",
+    "pyyaml>=6",  # PyMuPDF 的传递依赖，本包代码不直接 import
     "requests>=2.31",
     "beautifulsoup4>=4.12",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "ruff>=0.17",
 ]
 
 [project.scripts]

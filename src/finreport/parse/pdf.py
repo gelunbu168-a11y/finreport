@@ -109,7 +109,7 @@ def _image_area_ratio(page: Any, rects: list[Any]) -> float:
 
 
 def _skip_table_pages(document: Any, font_cache: dict[int, bool]) -> set[int]:
-    """扫描页与不可恢复字体页跳过 pdfplumber。"""
+    """扫描页与不可恢复字体页跳过表格提取。"""
     skip: set[int] = set()
     for index in range(document.page_count):
         page = document[index]
@@ -135,7 +135,7 @@ def _skip_table_pages(document: Any, font_cache: dict[int, bool]) -> set[int]:
 
 
 def _tables_for_page(page: Any, page_number: int, unit: str) -> list[dict[str, Any]]:
-    """用 pdfplumber 提取结构化表格。"""
+    """用 PyMuPDF 的 find_tables 提取结构化表格。"""
 
     tables: list[dict[str, Any]] = []
     for found in page.find_tables():
