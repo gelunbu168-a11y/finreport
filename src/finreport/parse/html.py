@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import heapq
 import re
 from typing import Any
 
@@ -47,23 +48,62 @@ def _dom_sort_key(path: str) -> tuple[int, ...]:
     """按 DOM 数字段自然排序。"""
     return tuple(int(value) for value in _SEGMENT_RE.findall(path or ""))
 
-def _element_text(element: Any) -> str:
-    """归一化元素可见文本。"""
-    return normalize_radicals(" ".join("".join(element.itertext()).split()))
-
-def _block_text(element: Any) -> str:
-    """段落文本包含内联子标签与子 tail。"""
+def _element_text(element: Any, cache: dict[Any, str] | None = None) -> str:
+    """归一化元素可见文本；子树结果缓存复用，避免重复 itertext。"""
+    if cache is None:
+        cache = {}
+    cached = cache.get(element)
+    if cached is not None:
+        return cached
     parts = [str(element.text or "")]
     for child in element:
         if isinstance(child.tag, str):
-            parts.append(_element_text(child))
+            parts.append(_element_text(child, cache))
+            parts.append(str(child.tail or ""))
+    text = normalize_radicals(" ".join(" ".join(parts).split()))
+    cache[element] = text
+    return text
+
+def _block_text(element: Any, cache: dict[Any, str]) -> str:
+    """段落文本包含内联子标签与子 tail，复用子树缓存。"""
+    parts = [str(element.text or "")]
+    for child in element:
+        if isinstance(child.tag, str):
+            parts.append(_element_text(child, cache))
             parts.append(str(child.tail or ""))
     return normalize_radicals(" ".join(" ".join(parts).split()))
 
-def _scan_dom(root: Any) -> tuple[dict[Any, str], list[dict[str, str]]]:
-    """一次 DFS 返回路径表与非表格文本块，跳过嵌套容器重复的同文正文。"""
+
+def _neg_key(path: str) -> tuple[int, ...]:
+    """文档顺序的反序键，供有界堆淘汰最靠后的候选。"""
+    return tuple(-value for value in _dom_sort_key(path))
+
+
+def _offer(
+    heap: list[tuple[tuple[int, ...], int, dict[str, Any]]],
+    block: dict[str, Any],
+    counter: int,
+    max_units: int,
+) -> None:
+    """把候选 block 放入至多 max_units 个的有界堆。"""
+    if max_units <= 0:
+        return
+    key = _neg_key(str(block.get("dom_path") or ""))
+    item = (key, counter, block)
+    if len(heap) < max_units:
+        heapq.heappush(heap, item)
+    elif key > heap[0][0]:
+        heapq.heapreplace(heap, item)
+
+def _scan_dom(
+    root: Any, max_units: int
+) -> tuple[dict[Any, str], list[dict[str, str]], int]:
+    """一次 DFS 返回路径表与有界文本块，跳过嵌套容器重复的同文正文。"""
     paths: dict[Any, str] = {}
-    texts: list[dict[str, str]] = []
+    cache: dict[Any, str] = {}
+    heap: list[tuple[tuple[int, ...], int, dict[str, Any]]] = []
+    counter = 0
+    total = 0
     label = _tag(root) or "html"
     stack: list[tuple[Any, str, bool, tuple[str, ...]]] = [(root, f"/{label}", False, ())]
     while stack:
@@ -73,10 +113,17 @@ def _scan_dom(root: Any) -> tuple[dict[Any, str], list[dict[str, str]]]:
         child_in_table = in_table or tag == "table"
         emitted_text = ""
         if not child_in_table and tag in _TEXT_TAGS:
-            candidate = _block_text(node)
+            candidate = _block_text(node, cache)
             if len(candidate) >= 2 and candidate not in ancestors:
                 emitted_text = candidate
-                texts.append({"kind": "text", "dom_path": path, "text": candidate})
+                total += 1
+                _offer(
+                    heap,
+                    {"kind": "text", "dom_path": path, "text": candidate},
+                    counter,
+                    max_units,
+                )
+                counter += 1
         next_ancestors = ancestors + ((emitted_text,) if emitted_text else ())
         counts: dict[str, int] = {}
         for child in node:
@@ -87,9 +134,9 @@ def _scan_dom(root: Any) -> tuple[dict[Any, str], list[dict[str, str]]]:
             counts[child_tag] = count
             child_path = f"{path}/{child_tag}[{count}]" if count > 1 else f"{path}/{child_tag}"
             stack.append((child, child_path, child_in_table, next_ancestors))
-    return paths, texts
+    return paths, [item[2] for item in heap], total
 
-def _table_rows(table: Any) -> list[list[dict[str, Any]]]:
+def _table_rows(table: Any, cache: dict[Any, str]) -> list[list[dict[str, Any]]]:
     """把 tr/th/td 转成带 colspan/rowspan 的二维 cell 结构。"""
     rows: list[list[dict[str, Any]]] = []
     for tr in table.xpath(".//tr"):
@@ -97,7 +144,7 @@ def _table_rows(table: Any) -> list[list[dict[str, Any]]]:
         for cell in tr.xpath("./th|./td"):
             cells.append(
                 {
-                    "text": _element_text(cell),
+                    "text": _element_text(cell, cache),
                     "colspan": cell.get("colspan", 1),
                     "rowspan": cell.get("rowspan", 1),
                 }
@@ -110,13 +157,15 @@ def parse_html(raw: bytes, *, max_units: int = 20000) -> dict[str, Any]:
     """线性化 HTML 全部 DOM block，表格直接输出 tables_json。"""
     parser = lxml_html.HTMLParser(encoding="utf-8", recover=True)
     root = lxml_html.fromstring(raw, parser=parser)
-    paths, text_blocks = _scan_dom(root)
-    blocks: list[dict[str, Any]] = []
+    paths, text_blocks, total = _scan_dom(root, max_units)
+    cache: dict[Any, str] = {}
+    heap: list[tuple[tuple[int, ...], int, dict[str, Any]]] = []
+    counter = 0
     for table in root.xpath("//table"):
         path = paths.get(table)
         if path is None:
             path = element_path(table)
-        rows = _table_rows(table)
+        rows = _table_rows(table, cache)
         if not rows:
             continue
         grid = expand_html_table(rows)
@@ -125,23 +174,31 @@ def parse_html(raw: bytes, *, max_units: int = 20000) -> dict[str, Any]:
             continue
         parent = table.getparent()
         context = parent if parent is not None else table
-        unit = extract_unit_declaration(_element_text(context)[:1200]) or ""
-        blocks.append(
+        unit = extract_unit_declaration(_element_text(context, cache)[:1200]) or ""
+        total += 1
+        _offer(
+            heap,
             TableBlock(
                 dom_path=path,
                 unit=unit,
                 headers=headers,
                 data_rows=data_rows,
                 caption=" ".join(table.xpath(".//caption/text()")),
-            ).to_dict()
+            ).to_dict(),
+            counter,
+            max_units,
         )
-    blocks.extend(text_blocks)
+        counter += 1
+    for block in text_blocks:
+        _offer(heap, block, counter, max_units)
+        counter += 1
+    blocks = [item[2] for item in heap]
     blocks.sort(key=lambda block: _dom_sort_key(str(block.get("dom_path") or "")))
 
     diagnostics: list[dict[str, str]] = []
-    truncated = len(blocks) > max_units
+    truncated = total > max_units
     if truncated:
-        dropped = len(blocks) - max_units
+        dropped = total - len(blocks)
         diagnostics.append(
             {
                 "code": "HTML-UNIT-001",

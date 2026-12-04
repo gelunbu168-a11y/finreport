@@ -81,13 +81,15 @@ def ingest_file(
         else None,
         rebuild_read_cache=False,
     )
-    build_note_map(db, parsed["doc_id"])
+    notes = build_note_map(db, parsed["doc_id"])
     if llm_route:
         config = _llm_config(llm_base_url, llm_model, llm_reasoning_effort)
-        parsed["classification"] = classify_document_sections(
+        classification = classify_document_sections(
             db, parsed["doc_id"], config=config, paths=resolved
         )
-    brief = build_brief(db, parsed["doc_id"], max_tokens=max_tokens, paths=resolved)
+        parsed["classification"] = classification
+        notes = classification["entries"]
+    brief = build_brief(db, parsed["doc_id"], max_tokens=max_tokens, paths=resolved, notes=notes)
     return _summary(brief, parsed)
 
 
@@ -180,7 +182,12 @@ def ingest_manifest(
         items.append(summary)
     ingested_count = sum(1 for item in items if item.get("status") == "ingested")
     missing_count = sum(1 for item in items if item.get("status") == "missing")
-    failed_count = sum(1 for item in items if item.get("status") == "failed")
+    failed_fetch_statuses = {"failed", "invalid_pdf", "downloaded_with_errors"}
+    failed_count = sum(
+        1
+        for item in items
+        if item.get("status") == "failed" or item.get("fetch_status") in failed_fetch_statuses
+    )
     return {
         "ticker": ticker,
         "market": market,
@@ -215,7 +222,7 @@ def run_company(
         ticker,
         years=years,
         types=types,
-        out_root=resolved.downloads,
+        out_root=None,
         latest_only=latest_only,
         force=force,
     )

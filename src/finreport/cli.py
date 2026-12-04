@@ -30,8 +30,8 @@ _V = [("--vlm-base-url", {}), ("--vlm-model", {}), ("--vlm-reasoning-effort", {}
 _LLM = [("--llm-route", _S), ("--llm-base-url", {}), ("--llm-model", {}), ("--llm-reasoning-effort", {})]
 _TOP = {
     "fetch": [("ticker", {}), ("--years", {}), ("--types", {"nargs": "+"}), ("--latest", _S), ("--out", {}), ("--force", _S), ("--r-files", _S)],
-    "parse": [("path", {}), ("--ticker", {}), ("--period", {}), ("--market", {"choices": ["cn", "hk", "us"]}), ("--force", _S), ("--online", _S)] + _LLM,
-    "ingest": [("file_or_manifest", {}), ("--ticker", {}), ("--period", {}), ("--market", {"choices": ["cn", "hk", "us"]}), ("--force", _S), ("--online", _S), ("--max-tokens", _I6000)] + _LLM,
+    "parse": [("path", {}), ("--ticker", {}), ("--period", {}), ("--market", {"choices": ["cn", "hk", "us"]}), ("--report-type", {"choices": ["annual", "quarterly"]}), ("--force", _S), ("--online", _S)] + _LLM,
+    "ingest": [("file_or_manifest", {}), ("--ticker", {}), ("--period", {}), ("--market", {"choices": ["cn", "hk", "us"]}), ("--report-type", {"choices": ["annual", "quarterly"]}), ("--force", _S), ("--online", _S), ("--max-tokens", _I6000)] + _LLM,
     "run": [("ticker", {}), ("--years", {}), ("--types", {"nargs": "+"}), ("--latest", _S), ("--force", _S), ("--online", _S), ("--max-tokens", _I6000)] + _LLM,
     "read": [],
 }
@@ -159,15 +159,15 @@ def _read(args: argparse.Namespace, paths: FinreportPaths) -> Any:
 def _execute(args: argparse.Namespace, paths: FinreportPaths) -> Any:
     """按顶层命令分发。"""
     if args.command == "fetch":
-        return download_company(args.ticker, years=_years(args.years), types=args.types or ["annual"], out_root=args.out or paths.downloads, latest_only=args.latest, force=args.force, include_r_files=args.r_files)
+        return download_company(args.ticker, years=_years(args.years), types=args.types or ["annual"], out_root=args.out or None, latest_only=args.latest, force=args.force, include_r_files=args.r_files)
     if args.command == "parse":
         db = FinreportDB(paths.ensure())
-        return parse_document(Path(args.path).expanduser().resolve(), db=db, paths=paths, ticker=args.ticker or "", market=(args.market or "").upper(), fiscal_period=args.period or "", force=args.force, online=args.online, llm_route=getattr(args, "llm_route", False), llm_config=_llm(args) if getattr(args, "llm_route", False) else None)
+        return parse_document(Path(args.path).expanduser().resolve(), db=db, paths=paths, ticker=args.ticker or "", market=(args.market or "").upper(), fiscal_period=args.period or "", report_type=getattr(args, "report_type", "") or "", force=args.force, online=args.online, llm_route=getattr(args, "llm_route", False), llm_config=_llm(args) if getattr(args, "llm_route", False) else None)
     if args.command == "ingest":
         source = Path(args.file_or_manifest).expanduser().resolve()
         if source.name == "download_manifest.json":
             return ingest_manifest(source, paths=paths, force=args.force, online=args.online, max_tokens=args.max_tokens, llm_route=args.llm_route, llm_base_url=args.llm_base_url, llm_model=args.llm_model, llm_reasoning_effort=args.llm_reasoning_effort)
-        return ingest_file(source, ticker=args.ticker, market=(args.market or "").upper() or None, fiscal_period=args.period, paths=paths, force=args.force, online=args.online, max_tokens=args.max_tokens, llm_route=args.llm_route, llm_base_url=args.llm_base_url, llm_model=args.llm_model, llm_reasoning_effort=args.llm_reasoning_effort)
+        return ingest_file(source, ticker=args.ticker, market=(args.market or "").upper() or None, fiscal_period=args.period, report_type=getattr(args, "report_type", "") or "annual", paths=paths, force=args.force, online=args.online, max_tokens=args.max_tokens, llm_route=args.llm_route, llm_base_url=args.llm_base_url, llm_model=args.llm_model, llm_reasoning_effort=args.llm_reasoning_effort)
     if args.command == "run":
         return run_company(args.ticker, years=_years(args.years), types=args.types, latest_only=args.latest, paths=paths, force=args.force, online=args.online, max_tokens=args.max_tokens, llm_route=args.llm_route, llm_base_url=args.llm_base_url, llm_model=args.llm_model, llm_reasoning_effort=args.llm_reasoning_effort)
     if args.command == "read":

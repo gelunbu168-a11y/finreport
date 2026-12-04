@@ -241,8 +241,10 @@ def download_filing(
             r_records.append({"r_file": html_file, "short_name": short_name})
 
     has_errors = bool(r_errors or taxonomy_errors)
-    if status != "cached":
-        status = "downloaded_with_errors" if has_errors else "downloaded"
+    if has_errors:
+        status = "downloaded_with_errors"
+    elif status != "cached":
+        status = "downloaded"
 
     digest = sha256_file(main_path)
     return {

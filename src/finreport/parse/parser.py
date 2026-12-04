@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import shutil
 import zipfile
 from pathlib import Path
@@ -19,7 +20,7 @@ from .xbrl import parse_xbrl
 
 # 唯一公开解析入口：哈希存证 → 格式分派 → 质量门禁 → 单库事务写入。
 
-PARSER_VERSION = "1.1.0"
+PARSER_VERSION = "1.1.1"
 _CONTRACT_VERSION = "1.0.0"
 _COMPANION_SUFFIXES = (".xsd", "_cal.xml", "_def.xml", "_lab.xml", "_pre.xml")
 
@@ -75,17 +76,47 @@ def _save_raw(paths: FinreportPaths, doc_id: str, raw: bytes, source: Path | Non
     return f"raw/{doc_id}/{filename}"
 
 
-def _zip_main(raw: bytes) -> tuple[bytes, str]:
-    """ZIP 包中优先取主 HTML，返回字节与实际条目名。"""
+def _zip_main(raw: bytes) -> tuple[bytes, str, dict[str, bytes]]:
+    """按内容选 ZIP 主报告，并返回供 Arelle 读取的 taxonomy 附件。"""
     import io
     from pathlib import PurePosixPath
 
+    def basename(name: str) -> str:
+        parts = PurePosixPath(name).parts
+        if not parts or any(part in ("..", "") for part in parts[:-1]) or name.startswith("/"):
+            return ""
+        return parts[-1]
+
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-        names = [name for name in archive.namelist() if name.lower().endswith((".htm", ".html"))]
+        names = [
+            name
+            for name in archive.namelist()
+            if basename(name) and basename(name).lower().endswith((".htm", ".html"))
+        ]
         if not names:
             raise ValueError("ZIP 中未找到 HTML 主文件")
-        selected = sorted(names)[0]
-        return archive.read(selected), PurePosixPath(selected).name
+        preferred = [
+            name
+            for name in names
+            if not re.search(r"(?:^|/)(?:R\d+|exhibit\w*)[._-]", name, re.I)
+        ]
+        pool = preferred or names
+        contents = {name: archive.read(name) for name in pool}
+
+        def score(name: str) -> int:
+            head = contents[name][:200000]
+            inline = int(b"ix:nonFraction" in head or b"inlineXBRL" in head)
+            return inline * 1000 + len(contents[name])
+
+        selected = max(pool, key=lambda name: (score(name), basename(name)))
+        attachments: dict[str, bytes] = {}
+        for name in archive.namelist():
+            short = basename(name)
+            if not short or short == basename(selected):
+                continue
+            if short.lower().endswith(_COMPANION_SUFFIXES):
+                attachments[short] = archive.read(name)
+        return contents[selected], basename(selected), attachments
 
 
 def parse_document(
@@ -96,7 +127,7 @@ def parse_document(
     ticker: str = "",
     market: str = "",
     fiscal_period: str = "",
-    report_type: str = "annual",
+    report_type: str = "",
     source_url: str | None = None,
     force: bool = False,
     online: bool = False,
@@ -129,19 +160,25 @@ def parse_document(
             "source_format": existing.get("source_format", ""),
             "artifact_count": artifact_count,
             "execution_status": "SUCCESS",
+            "quality_status": existing.get("quality_status", ""),
             "cached": True,
         }
 
     fmt = _detect(raw, source_path)
     archive_uri: str | None = None
+    zip_attachments: dict[str, bytes] = {}
     original_name = source_path.name if source_path else "document"
     if fmt == "zip":
         archive_uri = _save_raw(paths, doc_id, raw, source_path, "zip")
-        raw, entry_name = _zip_main(raw)
+        raw, entry_name, zip_attachments = _zip_main(raw)
         source_path = Path(entry_name)
         fmt = _detect(raw, source_path)
     storage_uri = _save_raw(paths, doc_id, raw, source_path, fmt)
     effective_path = paths.store / storage_uri
+    for name, payload in zip_attachments.items():
+        companion = effective_path.parent / name
+        if not companion.exists():
+            companion.write_bytes(payload)
     units: list[dict[str, Any]] = []
     facts: list[dict[str, Any]] = []
     views: list[dict[str, Any]] = []
@@ -209,6 +246,7 @@ def parse_document(
         "document_id": doc_id,
         "source_format": fmt,
         "archive_uri": archive_uri,
+        "zip_attachments": sorted(zip_attachments),
         "artifact_count": len(units) + len(facts) + len(views),
         "execution_status": "SUCCESS",
         "cached": False,

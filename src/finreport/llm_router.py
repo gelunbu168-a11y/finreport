@@ -244,6 +244,9 @@ def classify_document_sections(
     warnings: list[str] = []
     normalized: list[tuple[int, int, dict[str, Any]]] = []
     for item in rows:
+        if not isinstance(item, dict):
+            warnings.append("分类器返回非对象项，已跳过该块")
+            continue
         start, end = _safe_int(item.get("unit_start")), _safe_int(item.get("unit_end"))
         if start is None or end is None:
             warnings.append("分类器返回非法 unit_start/unit_end，已跳过该块")

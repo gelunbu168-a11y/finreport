@@ -90,15 +90,17 @@ def build_brief(
     out_dir: str | Path | None = None,
     max_tokens: int = 6000,
     paths: FinreportPaths | None = None,
+    notes: list[dict[str, Any]] | None = None,
 ) -> BriefSummary:
-    """生成 brief.md 与四个机器可读文件。"""
+    """生成 brief.md 与四个机器可读文件；外部提供 notes 时不重复构建。"""
     resolved_paths = paths or FinreportPaths()
     directory = Path(out_dir) if out_dir else resolved_paths.pack_dir(doc_id)
     directory.mkdir(parents=True, exist_ok=True)
     doc = db.get_document(doc_id) or {}
     units = db.list_units(doc_id)
     compact = build_compact_statements(db, doc_id, units=units)
-    notes = build_note_map(db, doc_id, units=units)
+    if notes is None:
+        notes = build_note_map(db, doc_id, units=units)
     radar = analyze_radar(doc_id, compact.lines, currency=compact.currency)
     ocr_pages = [unit["page_number"] for unit in units if unit.get("is_ocr_placeholder")]
 

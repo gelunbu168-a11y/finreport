@@ -34,3 +34,4 @@ data/
 .DS_Store
 .idea/
 .vscode/
+.codebuddy/
