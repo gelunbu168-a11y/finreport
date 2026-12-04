@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import re
+import tempfile
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -76,9 +78,17 @@ def open_pdf_repaired(source: Path) -> tuple[Any, int]:
             continue
     if not repaired:
         return document, 0
-    buffer = document.tobytes()
-    document.close()
-    return pymupdf.open(stream=buffer, filetype="pdf"), repaired
+    fd, temporary = tempfile.mkstemp(prefix="finreport-repair-", suffix=".pdf")
+    os.close(fd)
+    try:
+        document.save(temporary)
+        document.close()
+        return pymupdf.open(temporary), repaired
+    finally:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
 
 
 def _mojibake_ratio(text: str) -> float:
@@ -108,30 +118,25 @@ def _image_area_ratio(page: Any, rects: list[Any]) -> float:
     return min(1.0, covered / area)
 
 
-def _skip_table_pages(document: Any, font_cache: dict[int, bool]) -> set[int]:
-    """扫描页与不可恢复字体页跳过表格提取。"""
-    skip: set[int] = set()
-    for index in range(document.page_count):
-        page = document[index]
-        text = normalize_radicals(str(page.get_text("text") or ""))
-        if len(text.strip()) < 50:
-            rects: list[Any] = []
-            try:
-                for image in page.get_images(full=True):
-                    rects.extend(page.get_image_rects(image[0]))
-            except Exception:  # noqa: BLE001
-                rects = []
-            if _image_area_ratio(page, rects) > 0.8:
-                skip.add(index + 1)
-                continue
-        _, printable = text_quality(text)
-        unrecoverable = any(
-            is_unrecoverable_font(document, int(font[0]), str(font[2]), font_cache)
-            for font in page.get_fonts(full=True)
-        )
-        if (_mojibake_ratio(text) > 0.02 or printable < 0.6) and unrecoverable:
-            skip.add(index + 1)
-    return skip
+def _should_skip_table_page(
+    page: Any, text: str, document: Any, font_cache: dict[int, bool]
+) -> bool:
+    """用已提取文本判定扫描页或不可恢复字体页是否跳过表格提取。"""
+    if len(text.strip()) < 50:
+        rects: list[Any] = []
+        try:
+            for image in page.get_images(full=True):
+                rects.extend(page.get_image_rects(image[0]))
+        except Exception:  # noqa: BLE001
+            rects = []
+        if _image_area_ratio(page, rects) > 0.8:
+            return True
+    _, printable = text_quality(text)
+    unrecoverable = any(
+        is_unrecoverable_font(document, int(font[0]), str(font[2]), font_cache)
+        for font in page.get_fonts(full=True)
+    )
+    return (_mojibake_ratio(text) > 0.02 or printable < 0.6) and unrecoverable
 
 
 def _tables_for_page(page: Any, page_number: int, unit: str) -> list[dict[str, Any]]:
@@ -232,18 +237,23 @@ def parse_pdf(
             }
         )
     font_cache: dict[int, bool] = {}
-    skip = _skip_table_pages(document, font_cache)
     pages: list[str] = []
     digits: dict[str, list[str]] = {}
     tables_by_page: dict[int, list[dict[str, Any]]] = {}
     sources: dict[int, str] = {}
+    raw_texts: dict[int, str] = {}
+    skipped_pages: set[int] = set()
     units: list[dict[str, Any]] = []
 
     for index in range(document.page_count):
         page_number = index + 1
         page = document[index]
         raw_text = normalize_radicals(str(page.get_text("text") or ""))
+        raw_texts[page_number] = raw_text
         digits[str(page_number)] = _DIGIT_RE.findall(raw_text)
+        skip_page = _should_skip_table_page(page, raw_text, document, font_cache)
+        if skip_page:
+            skipped_pages.add(page_number)
         page_text = raw_text
         tables: list[dict[str, Any]] = []
         data_source = "pdf_text"
@@ -253,7 +263,7 @@ def parse_pdf(
             or "statement" in page_text.lower()
             or "表" in page_text
         )
-        if page_number not in skip and likely_table:
+        if not skip_page and likely_table:
             try:
                 tables = _tables_for_page(
                     page, page_number, extract_unit_declaration(page_text[:1200]) or ""
@@ -271,7 +281,7 @@ def parse_pdf(
             if cached is not None and cached.ok:
                 vlm_tables = parse_vlm_tables(cached.markdown)
                 degraded = (
-                    page_number in skip
+                    skip_page
                     or len(raw_text.strip()) < 10
                     or text_quality(raw_text)[1] < 0.6
                 )
@@ -291,13 +301,15 @@ def parse_pdf(
         page_number = index + 1
         tables = tables_by_page.get(page_number, [])
         text = _dedup_table_text(text, tables)
-        if tables or data_source == "vlm_ocr":
+        page_source = sources.get(page_number, "pdf_text")
+        if tables or page_source == "vlm_ocr":
             placeholder = False
         else:
+            page_raw = raw_texts.get(page_number, "")
             placeholder = (
-                page_number in skip
-                or len(raw_text.strip()) < 10
-                or text_quality(raw_text)[1] < 0.6
+                page_number in skipped_pages
+                or len(page_raw.strip()) < 10
+                or text_quality(page_raw)[1] < 0.6
             )
         units.append(
             {
@@ -305,16 +317,14 @@ def parse_pdf(
                 "unit_kind": "pdf_page",
                 "page_number": page_number,
                 "dom_path": None,
-                "data_source": "pdf_partial_missing"
-                if placeholder
-                else sources.get(page_number, "pdf_text"),
+                "data_source": "pdf_partial_missing" if placeholder else page_source,
                 "is_ocr_placeholder": int(placeholder),
                 "text": text or f"> [!WARNING] 第 {page_number} 页：OCR 占位，未开启 VLM OCR。",
                 "tables_json": tables,
                 "est_tokens": estimate_tokens(text),
             }
         )
-        if page_number in skip:
+        if page_number in skipped_pages:
             diagnostics.append(
                 {
                     "code": "PDF-TABLE-SKIP-001",

@@ -68,7 +68,9 @@ def compare_filings(
         reverse=True,
     )
     rows: dict[str, dict[str, Any]] = {}
-    main_units: set[str] = set()
+    currencies = {currency for _, _, currency in groups if currency}
+    if len(currencies) > 1:
+        warnings.append("跨期币种不一致：" + "、".join(sorted(currencies)) + "；禁止静默换算")
     for doc_id, lines, currency in groups:
         prefix = doc_id[-6:]
         for line in lines:
@@ -82,8 +84,6 @@ def compare_filings(
                     if currency
                     else line.unit
                 )
-                if unit:
-                    main_units.add(unit)
                 ref = line.refs.get(period, "")
                 row["values"][period] = {
                     "value": value,
@@ -92,9 +92,14 @@ def compare_filings(
                 }
                 if ref:
                     row["refs"].append(f"{prefix}:{ref}")
-    if len(main_units) > 1:
+    mixed_labels = [
+        row["label"]
+        for row in rows.values()
+        if len({entry.get("unit") for entry in row["values"].values() if entry.get("unit")}) > 1
+    ]
+    if mixed_labels:
         warnings.append(
-            "跨期主币种/单位不一致：" + "、".join(sorted(main_units)) + "；禁止静默换算"
+            f"{len(mixed_labels)} 个科目跨期单位不一致（如 {mixed_labels[0]}），已逐行禁止同比"
         )
     output = [
         "| 科目 | " + " | ".join(periods) + " | 同比 | ref |",
@@ -106,7 +111,7 @@ def compare_filings(
         current = row["values"].get(periods[0], {}) if periods else {}
         prior = row["values"].get(periods[1], {}) if len(periods) > 1 else {}
         value, before = current.get("value"), prior.get("value")
-        comparable = current.get("unit") == prior.get("unit") and len(main_units) <= 1
+        comparable = bool(current.get("unit")) and current.get("unit") == prior.get("unit")
         if value is not None and before not in (None, 0) and comparable:
             change = f"{(value - before) / abs(before) * 100:+.1f}%"
         elif value is not None and before is not None:

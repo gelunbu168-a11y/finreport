@@ -79,6 +79,7 @@ def ingest_file(
         llm_config=_llm_config(llm_base_url, llm_model, llm_reasoning_effort)
         if llm_route
         else None,
+        rebuild_read_cache=False,
     )
     build_note_map(db, parsed["doc_id"])
     if llm_route:
@@ -115,20 +116,54 @@ def ingest_manifest(
     for entry in entries:
         item = dict(entry or {})
         filename = str(item.get("file") or "")
-        if not filename:
+        relative = str(item.get("path") or "")
+        fetch_status = str(item.get("status") or "")
+        if not filename or not relative:
+            items.append(
+                {
+                    "file": filename,
+                    "path": relative,
+                    "status": "failed",
+                    "error": "manifest 条目缺少 file 或 path",
+                }
+            )
             continue
-        source = manifest_file.parent / "raw" / filename
-        if not source.exists():
-            source = manifest_file.parent / filename
-        if not source.exists():
-            items.append({"file": filename, "status": "missing"})
+        source = (manifest_file.parent / relative).resolve()
+        try:
+            source.relative_to(manifest_file.parent)
+        except ValueError:
+            items.append(
+                {
+                    "file": filename,
+                    "path": relative,
+                    "status": "failed",
+                    "error": "path 越出 manifest 目录",
+                }
+            )
             continue
+        if fetch_status in {"failed", "invalid_pdf"}:
+            items.append(
+                {
+                    "file": filename,
+                    "path": relative,
+                    "status": "failed",
+                    "fetch_status": fetch_status,
+                }
+            )
+            continue
+        if not source.is_file():
+            items.append({"file": filename, "path": relative, "status": "missing"})
+            continue
+        report_type = str(
+            item.get("type")
+            or ("quarterly" if str(item.get("form") or "").upper() == "10-Q" else "annual")
+        )
         summary = ingest_file(
             source,
             ticker=ticker,
             market=market,
             fiscal_period=str(item.get("fiscal_period") or ""),
-            report_type=str(item.get("type") or "annual"),
+            report_type=report_type,
             source_url=str(item.get("source_url") or "") or None,
             paths=paths,
             force=force,
@@ -139,9 +174,23 @@ def ingest_manifest(
             llm_model=llm_model,
             llm_reasoning_effort=llm_reasoning_effort,
         )
-        summary["status"] = item.get("status", "ingested")
+        summary["status"] = "ingested"
+        summary["fetch_status"] = fetch_status
+        summary["path"] = relative
         items.append(summary)
-    return {"ticker": ticker, "market": market, "count": len(items), "items": items}
+    ingested_count = sum(1 for item in items if item.get("status") == "ingested")
+    missing_count = sum(1 for item in items if item.get("status") == "missing")
+    failed_count = sum(1 for item in items if item.get("status") == "failed")
+    return {
+        "ticker": ticker,
+        "market": market,
+        "count": len(items),
+        "ingested_count": ingested_count,
+        "missing_count": missing_count,
+        "failed_count": failed_count,
+        "success": bool(items) and missing_count == 0 and failed_count == 0,
+        "items": items,
+    }
 
 
 def run_company(
@@ -185,6 +234,7 @@ def run_company(
         "ticker": fetched["ticker"],
         "market": fetched["market"],
         "manifest_path": fetched["manifest_path"],
+        "success": bool(ingested.get("success")),
         "ingested": ingested,
     }
 

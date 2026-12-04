@@ -30,6 +30,7 @@ def _seed_manifest(tmp_path: Path) -> Path:
             "FY2025_10K": {
                 "fiscal_period": "FY2025",
                 "file": "msft.htm",
+                "path": "raw/msft.htm",
                 "source_url": "http://localhost/offline",
             }
         },

@@ -8,6 +8,8 @@ from typing import Any
 
 from ..db import FinreportDB
 from ..paths import FinreportPaths
+from ..read.note_map import build_note_map
+from ..read.statements import build_compact_statements
 from ..text_norm import estimate_tokens
 from .html import parse_html
 from .pdf import parse_pdf
@@ -17,7 +19,7 @@ from .xbrl import parse_xbrl
 
 # 唯一公开解析入口：哈希存证 → 格式分派 → 质量门禁 → 单库事务写入。
 
-PARSER_VERSION = "1.0.8"
+PARSER_VERSION = "1.1.0"
 _CONTRACT_VERSION = "1.0.0"
 _COMPANION_SUFFIXES = (".xsd", "_cal.xml", "_def.xml", "_lab.xml", "_pre.xml")
 
@@ -31,16 +33,24 @@ def _source_bytes(source: Path | bytes) -> tuple[bytes, Path | None]:
 
 
 def _detect(raw: bytes, path: Path | None) -> str:
-    """探测 PDF / HTML / iXBRL / XBRL / ZIP。"""
+    """按内容优先探测 PDF / HTML / iXBRL / XBRL / ZIP，扩展名仅作兜底。"""
     name = str(path.name).lower() if path else ""
-    if name.endswith(".pdf") or raw[:5] == b"%PDF-":
+    if raw[:5] == b"%PDF-":
         return "pdf"
-    if name.endswith(".zip") or raw[:2] == b"PK":
+    if raw[:2] == b"PK":
         return "zip"
-    if b"inlineXBRL" in raw[:200000] or b"ix:nonFraction" in raw[:200000]:
+    head = raw[:200000]
+    if b"inlineXBRL" in head or b"ix:nonFraction" in head:
         return "inline_xbrl"
+    opening = raw[:4096].decode("utf-8", "ignore").lstrip().lower()
+    if opening.startswith("<!doctype html") or opening.startswith("<html") or "<body" in opening:
+        return "html"
     if name.endswith((".htm", ".html")):
         return "html"
+    if name.endswith(".pdf"):
+        return "pdf"
+    if name.endswith(".zip"):
+        return "zip"
     return "xbrl"
 
 
@@ -65,15 +75,17 @@ def _save_raw(paths: FinreportPaths, doc_id: str, raw: bytes, source: Path | Non
     return f"raw/{doc_id}/{filename}"
 
 
-def _zip_main(raw: bytes) -> bytes:
-    """ZIP 包中优先取主 HTML。"""
+def _zip_main(raw: bytes) -> tuple[bytes, str]:
+    """ZIP 包中优先取主 HTML，返回字节与实际条目名。"""
     import io
+    from pathlib import PurePosixPath
 
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         names = [name for name in archive.namelist() if name.lower().endswith((".htm", ".html"))]
         if not names:
             raise ValueError("ZIP 中未找到 HTML 主文件")
-        return archive.read(sorted(names)[0])
+        selected = sorted(names)[0]
+        return archive.read(selected), PurePosixPath(selected).name
 
 
 def parse_document(
@@ -90,6 +102,7 @@ def parse_document(
     online: bool = False,
     llm_route: bool = False,
     llm_config: Any | None = None,
+    rebuild_read_cache: bool = True,
 ) -> dict[str, Any]:
     """解析单份财报并原子写入唯一数据库。"""
     raw, source_path = _source_bytes(source)
@@ -97,18 +110,35 @@ def parse_document(
     doc_id = f"doc_{file_hash[:16]}"
     existing = db.get_document(doc_id)
     if existing and existing.get("parser_version") == PARSER_VERSION and not force:
+        db.update_document_metadata(
+            doc_id,
+            ticker=ticker,
+            market=market,
+            fiscal_period=fiscal_period,
+            report_type=report_type,
+            source_url=source_url,
+        )
+        artifact_count = (
+            len(db.list_units(doc_id))
+            + len(db.list_facts(doc_id))
+            + len(db.get_statement_views(doc_id))
+        )
         return {
             "doc_id": doc_id,
             "document_id": doc_id,
             "source_format": existing.get("source_format", ""),
-            "artifact_count": existing.get("byte_size", 0),
+            "artifact_count": artifact_count,
             "execution_status": "SUCCESS",
             "cached": True,
         }
 
     fmt = _detect(raw, source_path)
+    archive_uri: str | None = None
+    original_name = source_path.name if source_path else "document"
     if fmt == "zip":
-        raw = _zip_main(raw)
+        archive_uri = _save_raw(paths, doc_id, raw, source_path, "zip")
+        raw, entry_name = _zip_main(raw)
+        source_path = Path(entry_name)
         fmt = _detect(raw, source_path)
     storage_uri = _save_raw(paths, doc_id, raw, source_path, fmt)
     effective_path = paths.store / storage_uri
@@ -154,7 +184,7 @@ def parse_document(
     doc = {
         "doc_id": doc_id,
         "file_hash": file_hash,
-        "filename": source_path.name if source_path else "document",
+        "filename": original_name,
         "source_format": fmt,
         "market": market or "",
         "ticker": ticker or "",
@@ -170,11 +200,15 @@ def parse_document(
         "toc_json": toc,
     }
     db.replace_parsed_content(doc, units, facts=facts, views=views)
+    if rebuild_read_cache:
+        build_note_map(db, doc_id)
+        build_compact_statements(db, doc_id)
     compact_estimate = sum(int(unit.get("est_tokens") or 0) for unit in units)
     return {
         "doc_id": doc_id,
         "document_id": doc_id,
         "source_format": fmt,
+        "archive_uri": archive_uri,
         "artifact_count": len(units) + len(facts) + len(views),
         "execution_status": "SUCCESS",
         "cached": False,

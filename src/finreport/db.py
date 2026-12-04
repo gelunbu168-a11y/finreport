@@ -184,6 +184,11 @@ class FinreportDB:
         self.paths = paths if isinstance(paths, FinreportPaths) else FinreportPaths(paths)
         self.db_path = self.paths.db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        bootstrap = sqlite3.connect(str(self.db_path), timeout=30.0)
+        try:
+            bootstrap.execute("PRAGMA journal_mode=WAL")
+        finally:
+            bootstrap.close()
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
             self._migrate_notes(conn)
@@ -203,11 +208,10 @@ class FinreportDB:
 
     @contextmanager
     def _connect(self):  # type: ignore[no-untyped-def]
-        """打开连接并统一 WAL / busy_timeout 设置。"""
+        """打开连接并设置 busy_timeout（WAL 为库级状态，初始化时设置一次）。"""
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("PRAGMA journal_mode=WAL")
         try:
             yield conn
             conn.commit()
@@ -254,6 +258,39 @@ class FinreportDB:
                 f"INSERT INTO documents({columns}) VALUES({placeholders}) "
                 f"ON CONFLICT(doc_id) DO UPDATE SET {updates}",
                 [values.get(name) for name in _DOC_COLUMNS],
+            )
+
+    def update_document_metadata(
+        self,
+        doc_id: str,
+        *,
+        ticker: str = "",
+        market: str = "",
+        fiscal_period: str = "",
+        report_type: str | None = None,
+        source_url: str | None = None,
+    ) -> None:
+        """仅补写检索元数据，不触碰解析产物、创建时间与质量结果。"""
+        with self._connect() as conn:
+            current = conn.execute(
+                "SELECT ticker, market, fiscal_period, report_type, source_url "
+                "FROM documents WHERE doc_id=?",
+                (doc_id,),
+            ).fetchone()
+            if current is None:
+                return
+            conn.execute(
+                "UPDATE documents SET ticker=?, market=?, fiscal_period=?, report_type=?, "
+                "source_url=?, updated_at=? WHERE doc_id=?",
+                (
+                    ticker or current[0] or "",
+                    market or current[1] or "",
+                    fiscal_period or current[2] or "",
+                    report_type or current[3] or "annual",
+                    source_url or current[4],
+                    _now(),
+                    doc_id,
+                ),
             )
 
     def get_document(self, doc_id: str) -> dict[str, Any] | None:
@@ -325,43 +362,56 @@ class FinreportDB:
                 f"VALUES({','.join('?' for _ in _DOC_COLUMNS)})",
                 [doc_values.get(name) for name in _DOC_COLUMNS],
             )
-            for table in ("units", "units_fts", "xbrl_facts", "statement_views"):
+            for table in ("units", "units_fts", "xbrl_facts", "statement_views", "notes", "refs"):
                 conn.execute(f"DELETE FROM {table} WHERE doc_id=?", (doc_id,))
+            unit_rows: list[list[Any]] = []
+            fts_rows: list[list[Any]] = []
             for unit in units:
                 row = {**unit, "doc_id": doc_id}
                 row["tables_json"] = _dumps(row.get("tables_json") or [])
                 if "est_tokens" not in row:
                     row["est_tokens"] = estimate_tokens(str(row.get("text") or ""))
-                conn.execute(
-                    f"INSERT INTO units({','.join(_UNIT_COLUMNS)}) "
-                    f"VALUES({','.join('?' for _ in _UNIT_COLUMNS)})",
-                    [row.get(name) for name in _UNIT_COLUMNS],
-                )
-                conn.execute(
-                    "INSERT INTO units_fts(doc_id,unit_index,page_number,body_tokens) "
-                    "VALUES(?,?,?,?)",
-                    (
+                unit_rows.append([row.get(name) for name in _UNIT_COLUMNS])
+                fts_rows.append(
+                    [
                         doc_id,
                         row.get("unit_index"),
                         row.get("page_number"),
                         tokenize_for_fts(str(row.get("text") or "")),
-                    ),
+                    ]
                 )
+            if unit_rows:
+                conn.executemany(
+                    f"INSERT INTO units({','.join(_UNIT_COLUMNS)}) "
+                    f"VALUES({','.join('?' for _ in _UNIT_COLUMNS)})",
+                    unit_rows,
+                )
+                conn.executemany(
+                    "INSERT INTO units_fts(doc_id,unit_index,page_number,body_tokens) "
+                    "VALUES(?,?,?,?)",
+                    fts_rows,
+                )
+            fact_rows: list[list[Any]] = []
             for fact in facts:
                 row = {**fact, "doc_id": doc_id}
                 row["dimensions_json"] = _dumps(row.get("dimensions_json") or [])
-                conn.execute(
+                fact_rows.append([row.get(name) for name in _FACT_COLUMNS])
+            if fact_rows:
+                conn.executemany(
                     f"INSERT OR REPLACE INTO xbrl_facts({','.join(_FACT_COLUMNS)}) "
                     f"VALUES({','.join('?' for _ in _FACT_COLUMNS)})",
-                    [row.get(name) for name in _FACT_COLUMNS],
+                    fact_rows,
                 )
+            view_rows: list[list[Any]] = []
             for view in views:
                 row = {**view, "doc_id": doc_id}
                 row["rows_json"] = _dumps(row.get("rows") or row.get("rows_json") or [])
-                conn.execute(
+                view_rows.append([row.get(name) for name in _VIEW_COLUMNS])
+            if view_rows:
+                conn.executemany(
                     f"INSERT OR REPLACE INTO statement_views({','.join(_VIEW_COLUMNS)}) "
                     f"VALUES({','.join('?' for _ in _VIEW_COLUMNS)})",
-                    [row.get(name) for name in _VIEW_COLUMNS],
+                    view_rows,
                 )
 
     def update_unit_after_vlm(

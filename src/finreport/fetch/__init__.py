@@ -17,6 +17,7 @@ def download_company(
     out_root: Path | None = None,
     latest_only: bool = False,
     force: bool = False,
+    include_r_files: bool = False,
 ) -> dict[str, Any]:
     """下载一家公司财报并返回统一 manifest 摘要。"""
     # 市场下载器按需加载，避免纯 ticker 操作依赖 requests。
@@ -42,6 +43,7 @@ def download_company(
             str(target_root),
             force=force,
             latest_only=latest_only,
+            download_r_files=include_r_files,
         )
     elif market == "HK":
         items = hkex.download_company(

@@ -96,10 +96,10 @@ def build_brief(
     directory = Path(out_dir) if out_dir else resolved_paths.pack_dir(doc_id)
     directory.mkdir(parents=True, exist_ok=True)
     doc = db.get_document(doc_id) or {}
-    compact = build_compact_statements(db, doc_id)
-    notes = build_note_map(db, doc_id)
-    radar = analyze_radar(doc_id, compact.lines, currency=compact.currency)
     units = db.list_units(doc_id)
+    compact = build_compact_statements(db, doc_id, units=units)
+    notes = build_note_map(db, doc_id, units=units)
+    radar = analyze_radar(doc_id, compact.lines, currency=compact.currency)
     ocr_pages = [unit["page_number"] for unit in units if unit.get("is_ocr_placeholder")]
 
     overview = "\n".join(

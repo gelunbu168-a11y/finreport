@@ -257,11 +257,15 @@ def _ixbrl(
 
 
 def _pdf(
-    db: FinreportDB, doc_id: str, max_periods: int
+    db: FinreportDB,
+    doc_id: str,
+    max_periods: int,
+    units: list[dict[str, Any]] | None = None,
 ) -> tuple[list[StatementLine], dict[str, int], str, str, list[str]]:
     """PDF 分支：TOC 优先锁定页段，直接读取 tables_json。"""
     warnings: list[str] = []
-    units = db.list_units(doc_id)
+    if units is None:
+        units = db.list_units(doc_id)
     notes = [note for note in db.list_notes(doc_id) if note.get("kind") == "toc"]
     spans: dict[str, tuple[int, int]] = {}
     if not notes:
@@ -409,7 +413,11 @@ def _pdf(
 
 
 def build_compact_statements(
-    db: FinreportDB, doc_id: str, *, max_periods: int = 4
+    db: FinreportDB,
+    doc_id: str,
+    *,
+    max_periods: int = 4,
+    units: list[dict[str, Any]] | None = None,
 ) -> CompactStatementsResult:
     """统一三表压缩入口。"""
     doc = db.get_document(doc_id) or {}
@@ -418,7 +426,7 @@ def build_compact_statements(
         lines, scales, raw, currency, refs = _ixbrl(db, doc_id, max_periods)
         warnings: list[str] = []
     else:
-        lines, scales, raw, currency, warnings = _pdf(db, doc_id, max_periods)
+        lines, scales, raw, currency, warnings = _pdf(db, doc_id, max_periods, units)
         refs = []
     unit_notes = {
         statement: next(

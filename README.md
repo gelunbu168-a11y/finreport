@@ -58,6 +58,18 @@ finreport read section MSFT --period FY2025 --category revenue_segment --max-tok
 
 `<target>` 支持 `doc_xxx` 或 `ticker` + `--period`。VLM 默认关闭；只有显式 `--lazy-vlm` 且存在 `DOCPARSE_VLM_API_KEY` 才补读指定页。LLM 默认关闭；只有显式 `--llm-route` 或 `read classify`，且环境变量存在密钥时才发起 HTTP。LLM 只做分类、路由、页段定位，不搬运数字；所有 Role ID 与 unit 边界均由确定性代码硬校验。绝不推导或伪造原始报表行。
 
+SEC 的 R 报表默认不再下载（当前流程不消费它们）；确实需要时显式加 `finreport fetch MSFT --years 2025 --r-files`。
+
+## 破坏性变更（parser 1.1.0）
+
+本版**不兼容旧数据**，不提供迁移脚本：
+
+- 删除 `store/finreport.db`、`store/finreport.db-wal`、`store/finreport.db-shm` 以及旧的 `downloads/` 目录后重新 `fetch` / `run`。
+- `download_manifest.json` 的每个 item 必须带 `path`，值为相对 manifest 所在目录的路径：SEC 是 `<期间>/raw/<文件名>`，巨潮/港交所是 `raw/<文件名>`。缺少 `path` 的条目记为 `failed`，不再按旧约定猜测位置。
+- 强制重解析会同时清空并按新 units 重建 `notes`/`refs`，不要再依赖旧的附注 ID 与引用编号。
+
+**退出码**：`fetch` / `ingest` / `run` 的结果中任何 item 出现 `status` 为 `missing`、`failed`、`invalid_pdf` 或 `downloaded_with_errors`，或顶层 `success=false`，CLI 返回 **1**（即使部分成功）；全部成功才返回 0。`ingest` / `run` 的 JSON 额外包含 `ingested_count`、`missing_count`、`failed_count`、`success`。缓存命中会补写 ticker / 市场 / 期间，`artifact_count` 统一为落库的 unit + fact + view 数量。
+
 ## 环境变量
 
 - `FINREPORT_HOME`：状态根目录，缺省为项目根目录。

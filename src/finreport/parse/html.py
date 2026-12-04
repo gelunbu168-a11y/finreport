@@ -61,20 +61,23 @@ def _block_text(element: Any) -> str:
     return normalize_radicals(" ".join(" ".join(parts).split()))
 
 def _scan_dom(root: Any) -> tuple[dict[Any, str], list[dict[str, str]]]:
-    """一次 DFS 返回路径表与非表格文本块。"""
+    """一次 DFS 返回路径表与非表格文本块，跳过嵌套容器重复的同文正文。"""
     paths: dict[Any, str] = {}
     texts: list[dict[str, str]] = []
     label = _tag(root) or "html"
-    stack: list[tuple[Any, str, bool]] = [(root, f"/{label}", False)]
+    stack: list[tuple[Any, str, bool, tuple[str, ...]]] = [(root, f"/{label}", False, ())]
     while stack:
-        node, path, in_table = stack.pop()
+        node, path, in_table, ancestors = stack.pop()
         paths[node] = path
         tag = _tag(node)
         child_in_table = in_table or tag == "table"
+        emitted_text = ""
         if not child_in_table and tag in _TEXT_TAGS:
-            text = _block_text(node)
-            if len(text) >= 2:
-                texts.append({"kind": "text", "dom_path": path, "text": text})
+            candidate = _block_text(node)
+            if len(candidate) >= 2 and candidate not in ancestors:
+                emitted_text = candidate
+                texts.append({"kind": "text", "dom_path": path, "text": candidate})
+        next_ancestors = ancestors + ((emitted_text,) if emitted_text else ())
         counts: dict[str, int] = {}
         for child in node:
             if not isinstance(child.tag, str):
@@ -83,7 +86,7 @@ def _scan_dom(root: Any) -> tuple[dict[Any, str], list[dict[str, str]]]:
             count = counts.get(child_tag, 0) + 1
             counts[child_tag] = count
             child_path = f"{path}/{child_tag}[{count}]" if count > 1 else f"{path}/{child_tag}"
-            stack.append((child, child_path, child_in_table))
+            stack.append((child, child_path, child_in_table, next_ancestors))
     return paths, texts
 
 def _table_rows(table: Any) -> list[list[dict[str, Any]]]:
@@ -110,7 +113,9 @@ def parse_html(raw: bytes, *, max_units: int = 20000) -> dict[str, Any]:
     paths, text_blocks = _scan_dom(root)
     blocks: list[dict[str, Any]] = []
     for table in root.xpath("//table"):
-        path = paths.get(table, element_path(table))
+        path = paths.get(table)
+        if path is None:
+            path = element_path(table)
         rows = _table_rows(table)
         if not rows:
             continue
@@ -133,6 +138,17 @@ def parse_html(raw: bytes, *, max_units: int = 20000) -> dict[str, Any]:
     blocks.extend(text_blocks)
     blocks.sort(key=lambda block: _dom_sort_key(str(block.get("dom_path") or "")))
 
+    diagnostics: list[dict[str, str]] = []
+    truncated = len(blocks) > max_units
+    if truncated:
+        dropped = len(blocks) - max_units
+        diagnostics.append(
+            {
+                "code": "HTML-UNIT-001",
+                "status": "WARNING",
+                "message": f"DOM block 超过 {max_units}，已截断 {dropped} 个",
+            }
+        )
     units: list[dict[str, Any]] = []
     for index, block in enumerate(blocks[:max_units]):
         if block.get("headers"):
@@ -157,7 +173,7 @@ def parse_html(raw: bytes, *, max_units: int = 20000) -> dict[str, Any]:
                 "est_tokens": estimate_tokens(rendered),
             }
         )
-    return {"units": units, "diagnostics": []}
+    return {"units": units, "diagnostics": diagnostics}
 
 def _render_table(table: dict[str, Any]) -> str:
     """表格 unit 的可读文本。"""

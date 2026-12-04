@@ -71,6 +71,14 @@ def _digest(payload: Any) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _safe_int(value: Any) -> int | None:
+    """把模型返回的分段边界安全转成整数，坏值返回 None。"""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _content(data: Any) -> str:
     """提取 OpenAI 兼容响应正文。"""
     if isinstance(data, (bytes, bytearray)):
@@ -102,6 +110,8 @@ def _ask(
     key = _digest({
         "task": task, "doc_id": doc_id, "input_hash": _digest(input_data),
         "model": config.model, "prompt_version": LLM_ROUTER_PROMPT_VERSION,
+        "base_url": config.base_url or "",
+        "reasoning_effort": config.reasoning_effort or "",
     })
     cache_path = paths.llm_cache_path(key)
     if cache_path.exists():
@@ -231,16 +241,19 @@ def classify_document_sections(
     }
     raw = _ask(config, payload, paths, "classify_document_sections", doc_id, skeleton, transport)
     rows = raw if isinstance(raw, list) else []
-    rows = sorted(rows, key=lambda item: int(item.get("unit_start") or 0))
+    warnings: list[str] = []
+    normalized: list[tuple[int, int, dict[str, Any]]] = []
+    for item in rows:
+        start, end = _safe_int(item.get("unit_start")), _safe_int(item.get("unit_end"))
+        if start is None or end is None:
+            warnings.append("分类器返回非法 unit_start/unit_end，已跳过该块")
+            continue
+        normalized.append((start, end, item))
+    normalized.sort(key=lambda item: item[0])
     entries: list[dict[str, Any]] = []
     covered: set[int] = set()
     previous_end = -1
-    warnings: list[str] = []
-    for item in rows:
-        try:
-            start, end = int(item.get("unit_start")), int(item.get("unit_end"))
-        except (TypeError, ValueError):
-            continue
+    for start, end, item in normalized:
         start, end = max(0, start), min(total - 1, end)
         if start > end or start <= previous_end:
             continue

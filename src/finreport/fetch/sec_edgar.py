@@ -168,7 +168,7 @@ def download_filing(
     filing: SECFiling,
     cik: int,
     out_root: str,
-    download_r_files: bool = True,
+    download_r_files: bool = False,
     r_file_limit: int | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
@@ -272,7 +272,7 @@ def download_company(
     target_years: set[int] | None,
     types: list[str],
     out_root: str,
-    download_r_files: bool = True,
+    download_r_files: bool = False,
     r_file_limit: int | None = None,
     force: bool = False,
     latest_only: bool = False,
@@ -326,6 +326,10 @@ def download_company(
             }
         results.append(record)
 
+    for item in results:
+        if item.get("file"):
+            period = str(item.get("fiscal_period") or item.get("period") or "unknown")
+            item["path"] = os.path.join(period, "raw", str(item["file"]))
     manifest = {
         "ticker": ticker,
         "cik": cik,

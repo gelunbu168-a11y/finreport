@@ -29,7 +29,7 @@ _T = [("target", {}), ("--period", {})]
 _V = [("--vlm-base-url", {}), ("--vlm-model", {}), ("--vlm-reasoning-effort", {})]
 _LLM = [("--llm-route", _S), ("--llm-base-url", {}), ("--llm-model", {}), ("--llm-reasoning-effort", {})]
 _TOP = {
-    "fetch": [("ticker", {}), ("--years", {}), ("--types", {"nargs": "+"}), ("--latest", _S), ("--out", {}), ("--force", _S)],
+    "fetch": [("ticker", {}), ("--years", {}), ("--types", {"nargs": "+"}), ("--latest", _S), ("--out", {}), ("--force", _S), ("--r-files", _S)],
     "parse": [("path", {}), ("--ticker", {}), ("--period", {}), ("--market", {"choices": ["cn", "hk", "us"]}), ("--force", _S), ("--online", _S)] + _LLM,
     "ingest": [("file_or_manifest", {}), ("--ticker", {}), ("--period", {}), ("--market", {"choices": ["cn", "hk", "us"]}), ("--force", _S), ("--online", _S), ("--max-tokens", _I6000)] + _LLM,
     "run": [("ticker", {}), ("--years", {}), ("--types", {"nargs": "+"}), ("--latest", _S), ("--force", _S), ("--online", _S), ("--max-tokens", _I6000)] + _LLM,
@@ -58,6 +58,23 @@ def _json(payload: Any) -> str:
 def _emit(payload: Any) -> None:
     """输出一行 JSON。"""
     print(_json(payload))
+
+
+_FAILURE_STATUSES = {"missing", "failed", "invalid_pdf", "downloaded_with_errors"}
+
+
+def _has_failure(payload: Any) -> bool:
+    """递归判定业务结果中是否存在失败或缺失项。"""
+    if isinstance(payload, dict):
+        if payload.get("success") is False:
+            return True
+        for key in ("status", "fetch_status"):
+            if payload.get(key) in _FAILURE_STATUSES:
+                return True
+        return any(_has_failure(value) for value in payload.values())
+    if isinstance(payload, (list, tuple)):
+        return any(_has_failure(value) for value in payload)
+    return False
 
 
 def _safe(exc: Exception) -> str:
@@ -142,7 +159,7 @@ def _read(args: argparse.Namespace, paths: FinreportPaths) -> Any:
 def _execute(args: argparse.Namespace, paths: FinreportPaths) -> Any:
     """按顶层命令分发。"""
     if args.command == "fetch":
-        return download_company(args.ticker, years=_years(args.years), types=args.types or ["annual"], out_root=args.out or paths.downloads, latest_only=args.latest, force=args.force)
+        return download_company(args.ticker, years=_years(args.years), types=args.types or ["annual"], out_root=args.out or paths.downloads, latest_only=args.latest, force=args.force, include_r_files=args.r_files)
     if args.command == "parse":
         db = FinreportDB(paths.ensure())
         return parse_document(Path(args.path).expanduser().resolve(), db=db, paths=paths, ticker=args.ticker or "", market=(args.market or "").upper(), fiscal_period=args.period or "", force=args.force, online=args.online, llm_route=getattr(args, "llm_route", False), llm_config=_llm(args) if getattr(args, "llm_route", False) else None)
@@ -162,8 +179,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     """CLI 入口；成功 0，失败 1。"""
     args = _parser().parse_args(argv)
     try:
-        _emit(_execute(args, FinreportPaths(args.home)))
-        return 0
+        result = _execute(args, FinreportPaths(args.home))
+        _emit(result)
+        return 1 if _has_failure(result) else 0
     except Exception as exc:  # noqa: BLE001 —— CLI 统一错误出口
         print(_json({"error": type(exc).__name__, "message": _safe(exc)}), file=sys.stderr)
         return 1

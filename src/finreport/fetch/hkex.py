@@ -297,6 +297,9 @@ def download_company(
         )
         _log(f"  [OK] {filename} ({page_count}p, sha256={digest[:12]})")
 
+    for item in results:
+        if item.get("file"):
+            item["path"] = os.path.join("raw", str(item["file"]))
     manifest = {
         "ticker": ticker,
         "stock_id": stock_id,

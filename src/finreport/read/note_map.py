@@ -36,7 +36,9 @@ def statement_from_title(title: str) -> str:
     return ""
 
 
-def build_note_map(db: FinreportDB, doc_id: str) -> list[dict[str, Any]]:
+def build_note_map(
+    db: FinreportDB, doc_id: str, *, units: list[dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
     """构建附注地图并写回单库 notes 表。"""
     doc = db.get_document(doc_id) or {}
     notes: list[dict[str, Any]] = []
@@ -58,7 +60,8 @@ def build_note_map(db: FinreportDB, doc_id: str) -> list[dict[str, Any]]:
             }
         )
 
-    units = db.list_units(doc_id)
+    if units is None:
+        units = db.list_units(doc_id)
     for unit in units:
         text = normalize_radicals(str(unit.get("text") or ""))
         for line in text.splitlines()[:5]:
