@@ -159,7 +159,7 @@ def _read(args: argparse.Namespace, paths: FinreportPaths) -> Any:
 def _execute(args: argparse.Namespace, paths: FinreportPaths) -> Any:
     """按顶层命令分发。"""
     if args.command == "fetch":
-        return download_company(args.ticker, years=_years(args.years), types=args.types or ["annual"], out_root=args.out or None, latest_only=args.latest, force=args.force, include_r_files=args.r_files)
+        return download_company(args.ticker, years=_years(args.years), types=args.types or ["annual"], out_root=args.out or None, paths=paths, latest_only=args.latest, force=args.force, include_r_files=args.r_files)
     if args.command == "parse":
         db = FinreportDB(paths.ensure())
         return parse_document(Path(args.path).expanduser().resolve(), db=db, paths=paths, ticker=args.ticker or "", market=(args.market or "").upper(), fiscal_period=args.period or "", report_type=getattr(args, "report_type", "") or "", force=args.force, online=args.online, llm_route=getattr(args, "llm_route", False), llm_config=_llm(args) if getattr(args, "llm_route", False) else None)

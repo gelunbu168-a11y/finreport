@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 import zipfile
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -58,6 +60,32 @@ def test_fetch_and_run_use_isolated_download_root(
     monkeypatch.setattr("finreport.pipeline.ingest_manifest", lambda *_a, **_k: {"success": True})
     run_company("MSFT", latest_only=True, paths=FinreportPaths(home))
     assert seen[-1] == ("MSFT", None)
+
+
+def test_download_root_respects_caller_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """out_root=None 时按调用方 home 的市场/公司目录隔离，而非全局默认目录。"""
+    from finreport.fetch import sec_edgar as sec_module
+
+    monkeypatch.setitem(sys.modules, "requests", ModuleType("requests"))
+    bs4_stub = ModuleType("bs4")
+    bs4_stub.BeautifulSoup = object
+    monkeypatch.setitem(sys.modules, "bs4", bs4_stub)
+    paths = FinreportPaths(tmp_path / "home")
+    captured: list[str] = []
+
+    def fake_download(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        captured.append(str(args[3]))
+        return {"manifest_path": str(Path(captured[-1]) / "download_manifest.json")}
+
+    monkeypatch.setattr(sec_module, "download_company", fake_download)
+    monkeypatch.setattr("finreport.fetch.hkex.download_company", fake_download)
+    monkeypatch.setattr("finreport.fetch.cninfo.download_company", fake_download)
+    from finreport.fetch import download_company
+
+    download_company("MSFT", latest_only=True, paths=paths)
+    assert str(paths.downloads / "US" / "US_MSFT") == captured[0]
 
 
 def test_zip_selects_ixbrl_main_and_lands_attachments(tmp_path: Path) -> None:

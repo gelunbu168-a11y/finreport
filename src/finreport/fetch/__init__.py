@@ -18,6 +18,7 @@ def download_company(
     latest_only: bool = False,
     force: bool = False,
     include_r_files: bool = False,
+    paths: FinreportPaths | None = None,
 ) -> dict[str, Any]:
     """下载一家公司财报并返回统一 manifest 摘要。"""
     # 市场下载器按需加载，避免纯 ticker 操作依赖 requests。
@@ -27,11 +28,11 @@ def download_company(
     normalized = normalize_ticker(ticker_code, market)
     report_types = list(types or ["annual"])
 
-    paths = FinreportPaths()
+    active_paths = paths or FinreportPaths()
     target_root = (
         Path(out_root).expanduser().resolve()
         if out_root is not None
-        else paths.downloads / market / entity_id_of(normalized, market)
+        else active_paths.downloads / market / entity_id_of(normalized, market)
     )
     target_root.mkdir(parents=True, exist_ok=True)
 

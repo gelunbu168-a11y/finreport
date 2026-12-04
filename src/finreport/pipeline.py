@@ -225,6 +225,7 @@ def run_company(
         out_root=None,
         latest_only=latest_only,
         force=force,
+        paths=resolved,
     )
     ingested = ingest_manifest(
         fetched["manifest_path"],
