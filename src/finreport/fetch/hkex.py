@@ -12,6 +12,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from .http import sha256_file
+from .manifest import items_from_results, merge_previous_items, write_manifest
 
 # 港股披露易下载器：stockId 映射 → 会话握手 → 游标分页 → PDF 校验。
 BASE = "https://www1.hkexnews.hk"
@@ -141,8 +142,6 @@ def download_company(
     """下载一家港股公司并写 download_manifest.json。"""
     code5 = ticker.zfill(5)
     session = requests.Session()
-    stock_id = get_stock_id(session, code5)
-    _log(f"[HKEX] {ticker} stockId={stock_id}")
 
     current_year = datetime.date.today().year
     if target_years:
@@ -152,16 +151,52 @@ def download_company(
     from_date = f"{min_year}0101"
     to_date = f"{min(max_year + 1, current_year + 1)}1231"
 
-    rows = fetch_filings(
-        session,
-        stock_id,
-        from_date,
-        to_date,
-        t1code="40000",
-        t2code="-2",
-        row_range=200,
-    )
+    # stockId / 握手 / 分页任一环节失败都不应让整轮崩溃：记账后继续写 manifest。
+    stock_id = ""
+    listing_error: str | None = None
+    rows: list[dict[str, Any]] = []
+    try:
+        stock_id = get_stock_id(session, code5)
+        _log(f"[HKEX] {ticker} stockId={stock_id}")
+        rows = fetch_filings(
+            session,
+            stock_id,
+            from_date,
+            to_date,
+            t1code="40000",
+            t2code="-2",
+            row_range=200,
+        )
+    except Exception as exc:
+        listing_error = str(exc)
+        _log(f"[HKEX] 公告列表获取失败: {exc}")
     _log(f"[HKEX] 共 {len(rows)} 条公告")
+
+    results: list[dict[str, Any]] = []
+    if listing_error is not None:
+        results.append(
+            {
+                "fiscal_period": "",
+                "file": "",
+                "status": "failed",
+                "type": "listing",
+                "error": f"公告列表获取失败: {listing_error}",
+            }
+        )
+    supported = [report_type for report_type in types if report_type in ("annual", "h1")]
+    unsupported = [report_type for report_type in types if report_type not in ("annual", "h1")]
+    if unsupported:
+        _log(f"[HKEX] 港股仅支持 annual/h1，忽略: {unsupported}")
+    if types and not supported and listing_error is None:
+        results.append(
+            {
+                "fiscal_period": "",
+                "file": "",
+                "status": "failed",
+                "type": "unsupported",
+                "error": f"港股仅支持 annual/h1，收到: {types}",
+            }
+        )
 
     best: dict[tuple[str, int], dict[str, Any]] = {}
     for row in rows:
@@ -210,7 +245,6 @@ def download_company(
                 by_type[report_type] = (int(info["year"]), info)
         best = {(info["type"], info["year"]): info for _, info in by_type.values()}
 
-    results: list[dict[str, Any]] = []
     downloaded_any = False
     for report_type, year in sorted(best.keys(), key=lambda item: (item[1], item[0])):
         info = best[(report_type, year)]
@@ -300,16 +334,19 @@ def download_company(
     for item in results:
         if item.get("file"):
             item["path"] = os.path.join("raw", str(item["file"]))
+    items = items_from_results(results)
+    if any(not item.get("file") for item in results):
+        # 本轮有列表级失败：保留旧台账条目，已下载文件的记录不能被清空。
+        manifest_path = os.path.join(out_root, "download_manifest.json")
+        items = merge_previous_items(manifest_path, items)
     manifest = {
         "ticker": ticker,
         "stock_id": stock_id,
         "updated_at": datetime.datetime.now(tz=datetime.UTC).isoformat(timespec="seconds"),
-        "items": {str(item["file"]): item for item in results},
+        "items": items,
     }
     manifest_path = os.path.join(out_root, "download_manifest.json")
-    os.makedirs(out_root, exist_ok=True)
-    with open(manifest_path, "w", encoding="utf-8") as stream:
-        json.dump(manifest, stream, ensure_ascii=False, indent=2)
+    write_manifest(manifest_path, manifest)
     _log(f"[HKEX] Manifest: {manifest_path}")
     return results
 

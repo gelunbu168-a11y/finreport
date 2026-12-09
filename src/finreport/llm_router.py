@@ -89,11 +89,17 @@ def _content(data: Any) -> str:
 
 
 def _json_object(text: str) -> Any:
-    """从回答中截取首个 JSON 对象或数组。"""
+    """从回答中截取首个 JSON 对象或数组：以最靠前的开括号定界，
+    避免对象内含数组时被误截成数组（如 {"rows": [...]}）。"""
     text = text.strip()
-    for left, right in (("[", "]"), ("{", "}")):
-        if left in text and right in text:
-            return json.loads(text[text.index(left) : text.rindex(right) + 1])
+    starts = [
+        (text.find(left), left, right)
+        for left, right in (("{", "}"), ("[", "]"))
+        if left in text and right in text
+    ]
+    if starts:
+        index, _left, right = min(starts)
+        return json.loads(text[index : text.rindex(right) + 1])
     return json.loads(text)
 
 
@@ -115,7 +121,14 @@ def _ask(
     })
     cache_path = paths.llm_cache_path(key)
     if cache_path.exists():
-        return json.loads(cache_path.read_text(encoding="utf-8"))
+        try:
+            return json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            # 损坏缓存不得永久阻断请求：删除后重新请求并覆盖。
+            try:
+                cache_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     if not config.api_key or not config.base_url:
         raise ValueError("LLM 未授权：缺少 base_url 或 api_key")
     body = {
@@ -141,7 +154,7 @@ def _ask(
             ).read()
             result = _json_object(_content(response))
             cache_path.parent.mkdir(parents=True, exist_ok=True)
-            temp = cache_path.with_suffix(".json.tmp")
+            temp = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.json.tmp")
             temp.write_text(json.dumps(result, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
             os.replace(temp, cache_path)
             return result

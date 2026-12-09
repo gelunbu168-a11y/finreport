@@ -128,7 +128,8 @@ def ingest_file(
             db, parsed["doc_id"], config=config, paths=resolved
         )
         parsed["classification"] = classification
-        notes = classification["entries"]
+        if classification.get("entries"):
+            notes = classification["entries"]
     brief = build_brief(db, parsed["doc_id"], max_tokens=max_tokens, paths=resolved, notes=notes)
     return _summary(brief, parsed)
 

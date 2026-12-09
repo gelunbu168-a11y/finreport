@@ -20,7 +20,11 @@ _TITLES = {
 _NOTE_RE = re.compile(r"(?:附注|附註|Note)\s*(\d{1,3})", re.I)
 _NOTE_COL_RE = re.compile(r"附注|附註|note", re.I)
 _PERIOD_RE = re.compile(r"20\d{2}|本期|上期|期末|期初|上年|本年")
-_CURRENCY_RE = re.compile(r"人民币|人民幣|CNY|USD|HKD|港元|美元|元", re.I)
+_CURRENCY_RE = re.compile(
+    r"人民币|人民幣|美元|美金|港元|港币|人民元|CNY|RMB|USD|HKD"
+    r"|(?:单位|單位|币种|幣種)\s*[:：]?\s*元",
+    re.I,
+)
 
 
 @dataclass
@@ -71,9 +75,9 @@ def _period_key(period: Any) -> str:
     return f"{start[:10]}~{end[:10]}" if start and end else (end[:10] or start[:10] or "")
 
 
-def _period_sort(key: str) -> tuple[int, ...]:
-    """期间倒序键。"""
-    return tuple(int(part) for part in re.findall(r"\d+", key)) or (0,)
+def _period_sort(key: str) -> tuple[tuple[int, ...], str]:
+    """期间倒序键；数字相同的期间（如 本期/上期）以字符串兜底，保证排序稳定可复现。"""
+    return (tuple(int(part) for part in re.findall(r"\d+", key)) or (0,), key)
 
 
 def _clean_unit(unit: str | None) -> str:
@@ -95,8 +99,8 @@ def _scale_of(values: list[dict[str, Any]], unit: str) -> int:
         for value in values
         if isinstance(value, dict)
         and isinstance(value.get("value"), (int, float))
-        and not _is_share_unit(_clean_unit(str(value.get("unit") or "")))
-        and (not unit or _clean_unit(str(value.get("unit") or "")) == unit)
+        and not _is_share_unit(_clean_unit(str(value.get("unit") or unit)))
+        and _clean_unit(str(value.get("unit") or unit)) == unit
     ]
     nonzero = [value for value in numeric if abs(float(value["value"])) > 1e-6]
     if not numeric or any(abs(float(value["value"]) % 1000) > 1e-6 for value in numeric):
@@ -228,7 +232,11 @@ def _ixbrl(
                         "fact_id": fact.get("fact_id") or value.get("fact_id"),
                         "concept": str(row.get("concept") or ""),
                         "label": str(row.get("label") or ""),
-                        "value_raw": str(fact.get("value_raw") or number or ""),
+                        "value_raw": (
+                            str(fact["value_raw"])
+                            if fact.get("value_raw") not in (None, "")
+                            else ("" if number is None else str(number))
+                        ),
                         "unit": _clean_unit(str(fact.get("unit") or unit)),
                         "context_id": fact.get("context_id"),
                         "period_key": key,
@@ -356,7 +364,7 @@ def _pdf(
                     str(table.get("unit") or "") + " " + str(unit.get("text") or "")[:400]
                 )
             ):
-                currency = found.group(0)
+                currency = re.sub(r"^(?:单位|單位|币种|幣種)\s*[:：]?\s*", "", found.group(0))
             for row_index, row in enumerate(data_rows, start=1):
                 cells = [str(cell) for cell in row]
                 if not cells or not cells[0].strip():

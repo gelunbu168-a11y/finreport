@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import datetime
-import json
 import os
 import re
 import sys
@@ -11,6 +10,7 @@ from typing import Any
 import requests
 
 from .http import sha256_file
+from .manifest import items_from_results, merge_previous_items, write_manifest
 
 # 巨潮资讯 A 股下载器：搜索公告、按年选最新、下载 PDF 并校验页数。
 CNINFO_BASE = "https://www.cninfo.com.cn"
@@ -29,6 +29,22 @@ CAT_MAP = {
     "q1": "category_yjdbg_szsh",
     "q3": "category_sjdbg_szsh",
 }
+# announcementTime 是北京时间语义的 epoch 毫秒；按 UTC+8 取日期，避免本机时区偏移导致跨年错日。
+_CN_TZ = datetime.timezone(datetime.timedelta(hours=8))
+
+
+def _resolve_types(types: list[str]) -> list[str]:
+    """把请求类型映射到巨潮 category；quarterly 展开为 q1+q3，未知类型显式告警。"""
+    resolved: list[str] = []
+    for report_type in types:
+        if report_type == "quarterly":
+            resolved.extend(["q1", "q3"])
+        elif report_type in CAT_MAP:
+            resolved.append(report_type)
+        else:
+            _log(f"[CNINFO] A 股不支持报告类型 {report_type}，忽略")
+    seen: set[str] = set()
+    return [item for item in resolved if not (item in seen or seen.add(item))]
 
 
 def _log(message: str) -> None:
@@ -101,10 +117,20 @@ def download_company(
     results: list[dict[str, Any]] = []
     downloaded_any = False
 
-    for report_type in types:
-        category = CAT_MAP.get(report_type)
-        if not category:
-            continue
+    resolved_types = _resolve_types(types)
+    if not resolved_types:
+        results.append(
+            {
+                "fiscal_period": "",
+                "file": "",
+                "status": "failed",
+                "type": "unsupported",
+                "error": f"A 股仅支持 annual/h1/q1/q3/quarterly，收到: {types}",
+            }
+        )
+
+    for report_type in resolved_types:
+        category = CAT_MAP[report_type]
 
         best_by_year: dict[int, dict[str, Any]] = {}
         for page in range(1, 5):
@@ -124,9 +150,28 @@ def download_company(
                 "sortType": "",
                 "isHLtitle": "true",
             }
-            response = session.post(CNINFO_SEARCH, data=payload, timeout=30)
-            response.raise_for_status()
-            data = response.json() or {}
+            # 列表请求失败只终止该类型并记账，不能让已下载文件的 manifest 台账整体丢失。
+            try:
+                response = session.post(
+                    CNINFO_SEARCH,
+                    data=payload,
+                    headers={"User-Agent": CHROME_UA, "Referer": "https://www.cninfo.com.cn/"},
+                    timeout=30,
+                )
+                response.raise_for_status()
+                data = response.json() or {}
+            except Exception as exc:
+                _log(f"  [搜索失败] {report_type} 第 {page} 页: {exc}")
+                results.append(
+                    {
+                        "fiscal_period": f"SEARCH_{report_type}",
+                        "file": "",
+                        "status": "failed",
+                        "type": report_type,
+                        "error": f"公告列表获取失败: {exc}",
+                    }
+                )
+                break
             for announcement in data.get("announcements") or []:
                 title = re.sub(r"<[^>]+>", "", announcement.get("announcementTitle") or "")
                 year = cninfo_match(title, target_years)
@@ -147,7 +192,9 @@ def download_company(
                         "title": title,
                         "url": f"https://static.cninfo.com.cn/{url_path.lstrip('/')}",
                         "filing_date": (
-                            datetime.datetime.fromtimestamp(timestamp / 1000).strftime("%Y-%m-%d")
+                            datetime.datetime.fromtimestamp(
+                                timestamp / 1000, tz=_CN_TZ
+                            ).strftime("%Y-%m-%d")
                             if timestamp
                             else ""
                         ),
@@ -258,16 +305,19 @@ def download_company(
     for item in results:
         if item.get("file"):
             item["path"] = os.path.join("raw", str(item["file"]))
+    items = items_from_results(results)
+    if any(not item.get("file") for item in results):
+        # 本轮有列表级失败：保留旧台账条目，已下载文件的记录不能被清空。
+        manifest_path = os.path.join(out_root, "download_manifest.json")
+        items = merge_previous_items(manifest_path, items)
     manifest = {
         "ticker": ticker,
         "org_id": org_id,
         "updated_at": datetime.datetime.now(tz=datetime.UTC).isoformat(timespec="seconds"),
-        "items": {str(item["file"]): item for item in results},
+        "items": items,
     }
     manifest_path = os.path.join(out_root, "download_manifest.json")
-    os.makedirs(out_root, exist_ok=True)
-    with open(manifest_path, "w", encoding="utf-8") as stream:
-        json.dump(manifest, stream, ensure_ascii=False, indent=2)
+    write_manifest(manifest_path, manifest)
     _log(f"[CNINFO] Manifest: {manifest_path}")
     return results
 

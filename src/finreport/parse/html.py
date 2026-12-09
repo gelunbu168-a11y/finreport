@@ -4,6 +4,7 @@ import heapq
 import re
 from typing import Any
 
+from lxml import etree
 from lxml import html as lxml_html
 
 from ..text_norm import estimate_tokens, normalize_radicals
@@ -137,9 +138,9 @@ def _scan_dom(
     return paths, [item[2] for item in heap], total
 
 def _table_rows(table: Any, cache: dict[Any, str]) -> list[list[dict[str, Any]]]:
-    """把 tr/th/td 转成带 colspan/rowspan 的二维 cell 结构。"""
+    """把 tr/th/td 转成带 colspan/rowspan 的二维 cell 结构；嵌套表的行归内层表。"""
     rows: list[list[dict[str, Any]]] = []
-    for tr in table.xpath(".//tr"):
+    for tr in table.xpath("./tr|./thead/tr|./tbody/tr|./tfoot/tr"):
         cells: list[dict[str, Any]] = []
         for cell in tr.xpath("./th|./td"):
             cells.append(
@@ -153,10 +154,36 @@ def _table_rows(table: Any, cache: dict[Any, str]) -> list[list[dict[str, Any]]]
             rows.append(cells)
     return rows
 
+def _detect_encoding(raw: bytes) -> str | None:
+    """声明 charset 时交给 lxml 尊重；否则按 UTF-8/GB18030 探测，避免强制 UTF-8 乱码。"""
+    if re.search(rb"<meta[^>]+charset", raw[:4096], re.I):
+        return None
+    for candidate in ("utf-8", "gb18030"):
+        try:
+            raw.decode(candidate)
+            return candidate
+        except UnicodeDecodeError:
+            continue
+    return None
+
+
+def _empty_result(message: str) -> dict[str, Any]:
+    """空文档返回空 units 与诊断，而不是抛 ParserError 中断整篇解析。"""
+    return {
+        "units": [],
+        "diagnostics": [{"code": "HTML-EMPTY-001", "status": "WARNING", "message": message}],
+    }
+
+
 def parse_html(raw: bytes, *, max_units: int = 20000) -> dict[str, Any]:
     """线性化 HTML 全部 DOM block，表格直接输出 tables_json。"""
-    parser = lxml_html.HTMLParser(encoding="utf-8", recover=True)
-    root = lxml_html.fromstring(raw, parser=parser)
+    if not raw or not raw.strip():
+        return _empty_result("HTML 内容为空")
+    parser = lxml_html.HTMLParser(encoding=_detect_encoding(raw), recover=True)
+    try:
+        root = lxml_html.fromstring(raw, parser=parser)
+    except etree.ParserError:
+        return _empty_result("HTML 无法解析")
     paths, text_blocks, total = _scan_dom(root, max_units)
     cache: dict[Any, str] = {}
     heap: list[tuple[tuple[int, ...], int, dict[str, Any]]] = []

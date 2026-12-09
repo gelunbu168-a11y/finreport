@@ -36,6 +36,23 @@ def extract_unit_declaration(lines: list[str] | str) -> str | None:
     return match.group(1) if match else None
 
 
+def _consume_pending(
+    pending: dict[int, tuple[str, int, int]], current: list[str], column: int
+) -> int:
+    """回填挂起的 rowspan 单元格，宽度按其 colspan 展开，返回下一列号。
+
+    续行必须占满 colspan 列，否则后续单元格整体左移、数值与表头错位。
+    """
+    text, remaining, span = pending[column]
+    for offset in range(span):
+        current.append(text if offset == 0 else "")
+    if remaining > 1:
+        pending[column] = (text, remaining - 1, span)
+    else:
+        del pending[column]
+    return column + span
+
+
 def expand_html_table(rows: list[list[Any]]) -> list[list[str]]:
     """按 colspan/rowspan 展开 HTML 表格为矩形网格。"""
     grid: list[list[str]] = []
@@ -44,25 +61,13 @@ def expand_html_table(rows: list[list[Any]]) -> list[list[str]]:
         current: list[str] = []
         column = 0
         while column in pending:
-            text, remaining, span = pending[column]
-            current.append(text)
-            if remaining > 1:
-                pending[column] = (text, remaining - 1, span)
-            else:
-                del pending[column]
-            column += 1
+            column = _consume_pending(pending, current, column)
         for cell in row:
             text = _cell_text(cell)
             colspan = _cell_span(cell, "colspan")
             rowspan = _cell_span(cell, "rowspan")
             while column in pending:
-                text_pending, remaining, span = pending[column]
-                current.append(text_pending)
-                if remaining > 1:
-                    pending[column] = (text_pending, remaining - 1, span)
-                else:
-                    del pending[column]
-                column += 1
+                column = _consume_pending(pending, current, column)
             for offset in range(colspan):
                 current.append(text if offset == 0 else "")
                 if rowspan > 1 and offset == 0:
