@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from typing import Any
 
 from .http import http_get, sha256_file
+from .manifest import write_manifest
 
 # SEC EDGAR 美股下载器：保留主文档、FilingSummary、扩展 taxonomy 与 R 文件。
 _LEGACY_PLACEHOLDER_UA = "contact@local-research.org"
@@ -74,6 +75,22 @@ def _locate_cached(out_root: str, primary_document: str) -> str | None:
     return hits[0] if hits else None
 
 
+def _is_cached_file(path: str) -> bool:
+    """缓存文件必须存在且非空；中断残留的 0 字节文件视为未缓存。"""
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) > 0
+    except OSError:
+        return False
+
+
+def _write_atomic(path: str, payload: bytes) -> None:
+    """先写 .part 再原子替换，进程中断不会留下截断文件被当作缓存。"""
+    temporary = f"{path}.part"
+    with open(temporary, "wb") as stream:
+        stream.write(payload)
+    os.replace(temporary, path)
+
+
 def _download_taxonomy(base: str, raw_dir: str) -> tuple[list[str], list[dict[str, Any]]]:
     """下载公司扩展 taxonomy，失败逐项记录且不掩盖主文档结果。"""
     try:
@@ -89,13 +106,13 @@ def _download_taxonomy(base: str, raw_dir: str) -> tuple[list[str], list[dict[st
         if not name.endswith(_TAXONOMY_SUFFIXES):
             continue
         local = os.path.join(raw_dir, name)
-        if not os.path.exists(local):
+        if not _is_cached_file(local):
             try:
-                with open(local, "wb") as stream:
-                    stream.write(_sec_get(f"{base}/{name}"))
+                payload = _sec_get(f"{base}/{name}")
             except Exception as exc:
                 errors.append({"file": name, "error": str(exc)})
                 continue
+            _write_atomic(local, payload)
         names.append(name)
     return names, errors
 
@@ -137,24 +154,41 @@ def ticker_to_cik(ticker: str) -> int | None:
     return None
 
 
-def fetch_submissions(cik: int) -> list[SECFiling]:
-    """拉取公司最近年度/季度申报。"""
-    payload = json.loads(_sec_get(SUBMISSIONS_URL.format(cik=cik)))
-    recent = payload["filings"]["recent"]
-    report_dates = recent.get("reportDate") or [""] * len(recent["form"])
+def _parse_filings_block(block: dict[str, Any]) -> list[SECFiling]:
+    """解析 submissions JSON 的一个列式数据块（recent 或历史子文件）。"""
+    report_dates = block.get("reportDate") or [""] * len(block["form"])
     filings: list[SECFiling] = []
-    for index, form in enumerate(recent["form"]):
+    for index, form in enumerate(block["form"]):
         if form not in ("10-K", "20-F", "10-Q"):
             continue
         filings.append(
             SECFiling(
                 form=form,
-                filing_date=recent["filingDate"][index],
+                filing_date=block["filingDate"][index],
                 report_date=report_dates[index] if index < len(report_dates) else "",
-                accession=recent["accessionNumber"][index],
-                primary_document=recent["primaryDocument"][index],
+                accession=block["accessionNumber"][index],
+                primary_document=block["primaryDocument"][index],
             )
         )
+    return filings
+
+
+def fetch_submissions(cik: int, include_history: bool = False) -> list[SECFiling]:
+    """拉取公司年度/季度申报；recent 只含最近约 1000 条，历史子文件按需补拉。"""
+    url = SUBMISSIONS_URL.format(cik=cik)
+    payload = json.loads(_sec_get(url))
+    filings_data = payload["filings"]
+    filings = _parse_filings_block(filings_data["recent"])
+    if not include_history:
+        return filings
+    base_dir = url.rsplit("/", 1)[0]
+    for name in filings_data.get("files") or []:
+        try:
+            block = json.loads(_sec_get(f"{base_dir}/{name}"))
+        except Exception as exc:
+            _log(f"[SEC] 历史子文件 {name} 拉取失败，更早年份可能缺失: {exc}")
+            continue
+        filings.extend(_parse_filings_block(block))
     return filings
 
 
@@ -207,16 +241,14 @@ def download_filing(
     reports_dir = os.path.join(raw_dir, "reports")
     os.makedirs(reports_dir, exist_ok=True)
     main_path = os.path.join(raw_dir, filing.primary_document)
-    if not os.path.exists(main_path):
-        with open(main_path, "wb") as stream:
-            stream.write(main_bytes)
+    if not _is_cached_file(main_path):
+        _write_atomic(main_path, main_bytes)
 
     summary_url = f"{base}/FilingSummary.xml"
     summary_path = os.path.join(raw_dir, "FilingSummary.xml")
-    if not os.path.exists(summary_path):
+    if not _is_cached_file(summary_path):
         summary_bytes = _sec_get(summary_url)
-        with open(summary_path, "wb") as stream:
-            stream.write(summary_bytes)
+        _write_atomic(summary_path, summary_bytes)
         _log("  [FilingSummary] downloaded")
     else:
         with open(summary_path, "rb") as stream:
@@ -240,14 +272,14 @@ def download_filing(
         selected = reports[:r_file_limit] if r_file_limit else reports
         for index, (html_file, short_name) in enumerate(selected, 1):
             local = os.path.join(reports_dir, html_file)
-            if not os.path.exists(local):
+            if not _is_cached_file(local):
                 try:
-                    with open(local, "wb") as stream:
-                        stream.write(_sec_get(f"{base}/{html_file}"))
+                    payload = _sec_get(f"{base}/{html_file}")
                 except Exception as exc:
                     _log(f"  [R] {html_file} 下载失败: {exc}")
                     r_errors.append({"r_file": html_file, "error": str(exc)})
                     continue
+                _write_atomic(local, payload)
                 if index % 10 == 0 or index == len(selected):
                     _log(f"  [R文件] {index}/{len(selected)} downloaded")
             r_records.append({"r_file": html_file, "short_name": short_name})
@@ -293,12 +325,17 @@ def download_company(
 ) -> list[dict[str, Any]]:
     """下载一家美股公司并写 download_manifest.json。"""
     forms_set: set[str] = set()
+    unsupported: list[str] = []
     for report_type in types:
         normalized = report_type.lower()
         if normalized == "annual":
             forms_set.update(["10-K", "20-F"])
         elif normalized in ("q1", "q2", "q3", "quarterly"):
             forms_set.add("10-Q")
+        else:
+            unsupported.append(report_type)
+    if unsupported:
+        _log(f"[SEC] 美股仅支持 annual/quarterly/q1-q3，忽略: {unsupported}")
     if not forms_set:
         forms_set = {"10-K", "20-F"}
     forms = sorted(forms_set)
@@ -310,7 +347,8 @@ def download_company(
         raise ValueError(f"未找到 ticker {ticker} 对应的 CIK")
     _log(f"[SEC] {ticker} CIK={cik}")
 
-    filings = fetch_submissions(cik)
+    # recent 只覆盖最近约 1000 条申报；显式指定年份时补拉历史子文件，避免更早年份静默缺失。
+    filings = fetch_submissions(cik, include_history=bool(target_years))
     selected = filter_filings(filings, target_years, forms)
     if latest_only and selected:
         by_form: dict[str, SECFiling] = {}
@@ -326,7 +364,8 @@ def download_company(
         try:
             record = download_filing(filing, cik, out_root, download_r_files, r_file_limit, force)
         except Exception as exc:
-            fallback = f"FY{filing.report_date[:4]}_{'20F' if filing.form == '20-F' else '10K'}"
+            fallback_tag = {"20-F": "20F", "10-Q": "10Q"}.get(filing.form, "10K")
+            fallback = f"FY{filing.report_date[:4]}_{fallback_tag}"
             base = ARCHIVE_BASE.format(cik=cik, acc_dir=filing.acc_dir)
             record = {
                 "form": filing.form,
@@ -344,18 +383,26 @@ def download_company(
         if item.get("file"):
             period = str(item.get("fiscal_period") or item.get("period") or "unknown")
             item["path"] = os.path.join(period, "raw", str(item["file"]))
+    items: dict[str, dict[str, Any]] = {}
+    for item in results:
+        key = str(item.get("period") or item.get("fiscal_period") or "unknown")
+        previous = items.get(key)
+        # 同 key 冲突时失败记录不得挤掉成功记录，否则已下载文件永远不会被 ingest。
+        if (
+            previous is not None
+            and item.get("status") == "failed"
+            and previous.get("status") != "failed"
+        ):
+            continue
+        items[key] = item
     manifest = {
         "ticker": ticker,
         "cik": cik,
         "updated_at": datetime.datetime.now(tz=datetime.UTC).isoformat(timespec="seconds"),
-        "items": {
-            item.get("period", item.get("fiscal_period", "unknown")): item for item in results
-        },
+        "items": items,
     }
     manifest_path = os.path.join(out_root, "download_manifest.json")
-    os.makedirs(out_root, exist_ok=True)
-    with open(manifest_path, "w", encoding="utf-8") as stream:
-        json.dump(manifest, stream, ensure_ascii=False, indent=2)
+    write_manifest(manifest_path, manifest)
     _log(f"[SEC] Manifest: {manifest_path}")
     return results
 

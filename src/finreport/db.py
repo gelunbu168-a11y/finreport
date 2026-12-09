@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
@@ -329,6 +330,32 @@ class FinreportDB:
         if row is None:
             raise KeyError(f"未找到 ticker={target!r} period={period!r} 对应文档")
         return str(row["doc_id"])
+
+    def resolve_doc_id_by_year(self, target: str, year: int | str) -> str:
+        """按 ticker + 财年解析 doc_id：精确 FY{year} 优先，其次同年年报变体（FY2024_10K 等），
+        最后才接受同年的季度/半年变体（FY2024_Q1、FY2024H1）。"""
+        prefix = f"FY{year}"
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT doc_id, fiscal_period FROM documents"
+                " WHERE ticker=? AND (fiscal_period=? OR fiscal_period LIKE ?)"
+                " ORDER BY updated_at DESC, doc_id DESC",
+                (target, prefix, f"{prefix}%"),
+            ).fetchall()
+        candidates = [
+            (doc_id, str(period))
+            for doc_id, period in rows
+            if period == prefix or not str(period)[len(prefix) : len(prefix) + 1].isdigit()
+        ]
+        if not candidates:
+            raise KeyError(f"未找到 ticker={target!r} 财年={year!r} 对应文档")
+
+        def rank(item: tuple[str, str]) -> tuple[int, int]:
+            period = item[1]
+            tail = period[len(prefix) :]
+            return (period != prefix, 1 if re.search(r"[QH]\d", tail) else 0)
+
+        return sorted(candidates, key=rank)[0][0]
 
     def replace_parsed_content(
         self,

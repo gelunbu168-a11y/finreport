@@ -153,7 +153,7 @@ def _read(args: argparse.Namespace, paths: FinreportPaths) -> Any:
     if command == "compare":
         targets = list(args.targets or [])
         if args.ticker and args.years:
-            targets = [db.resolve_doc_id(args.ticker, period=f"FY{year}") for year in sorted(_years(args.years) or set())]
+            targets = [db.resolve_doc_id_by_year(args.ticker, year) for year in sorted(_years(args.years) or set())]
         return compare_filings(db, targets, statement=args.statement, max_tokens=args.max_tokens).to_dict()
     raise ValueError(f"未知 read 子命令：{command}")
 

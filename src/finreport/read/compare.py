@@ -38,9 +38,14 @@ def _key(label: str, concept: str) -> str:
     return concept.lower() if concept else _PUNCT.sub("", to_simplified(label).lower())
 
 
-def _period_sort(key: str) -> tuple[int, ...]:
-    """期间倒序键。"""
-    return tuple(int(part) for part in re.findall(r"\d+", key)) or (0,)
+def _period_sort(key: str) -> tuple[tuple[int, ...], str]:
+    """期间倒序键；数字相同的期间（如 本期/上期）以字符串兜底，保证排序稳定可复现。"""
+    return (tuple(int(part) for part in re.findall(r"\d+", key)) or (0,), key)
+
+
+def _fmt(value: float) -> str:
+    """数值展示；保留每股指标等小数，不再一律抹成整数。"""
+    return f"{value:,.0f}" if value == int(value) else f"{value:,.2f}"
 
 
 def compare_filings(
@@ -108,8 +113,9 @@ def compare_filings(
     structured: list[dict[str, Any]] = []
     for row in sorted(rows.values(), key=lambda item: item["label"]):
         cells = [row["label"]]
-        current = row["values"].get(periods[0], {}) if periods else {}
-        prior = row["values"].get(periods[1], {}) if len(periods) > 1 else {}
+        row_periods = sorted(row["values"], key=_period_sort, reverse=True)
+        current = row["values"].get(row_periods[0], {}) if row_periods else {}
+        prior = row["values"].get(row_periods[1], {}) if len(row_periods) > 1 else {}
         value, before = current.get("value"), prior.get("value")
         comparable = bool(current.get("unit")) and current.get("unit") == prior.get("unit")
         if value is not None and before not in (None, 0) and comparable:
@@ -120,7 +126,7 @@ def compare_filings(
             change = "N/A（缺数）"
         for period in periods:
             entry = row["values"].get(period, {})
-            cells.append("—" if entry.get("value") is None else f"{entry['value']:,.0f}")
+            cells.append("—" if entry.get("value") is None else _fmt(entry["value"]))
         cells.extend([change, ",".join(row["refs"])])
         output.append("| " + " | ".join(cells) + " |")
         structured.append({**row, "yoy_pct": change})

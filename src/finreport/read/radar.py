@@ -77,7 +77,7 @@ def _two_periods(line: StatementLine) -> tuple[str, str, float | None, float | N
     """取最近两期非空数值。"""
     periods = sorted(
         (key for key, value in line.values.items() if value is not None),
-        key=lambda key: tuple(int(n) for n in re.findall(r"\d+", key)) or (0,),
+        key=lambda key: (tuple(int(n) for n in re.findall(r"\d+", key)) or (0,), key),
         reverse=True,
     )
     return (
@@ -109,18 +109,14 @@ def analyze_radar(
         numeric = [
             (pair, line) for pair, line in numeric if pair[2] is not None and pair[3] is not None
         ]
-        base = max((abs(float(pair[2])) for pair, _ in numeric), default=0.0)
-        max_line = max(
-            (line for _, line in numeric),
-            key=lambda line: max(abs(value or 0) for value in line.values.values()),
-            default=None,
-        )
+        top = max(numeric, key=lambda item: abs(float(item[0][2])), default=None)
+        base = abs(float(top[0][2])) if top else 0.0
         metrics[statement] = {
             "row_count": len(group),
             "periods": sorted({key for line in group for key in line.values}, reverse=True),
-            "max_abs_label": max_line.label if max_line else "",
+            "max_abs_label": top[1].label if top else "",
             "max_abs_value": base,
-            "max_abs_ref": max_line.refs.get(_two_periods(max_line)[0], "") if max_line else "",
+            "max_abs_ref": top[1].refs.get(top[0][0], "") if top else "",
         }
         if base == 0:
             warnings.append(f"{statement}: 缺少可用基准体量，金额门槛检查已跳过")

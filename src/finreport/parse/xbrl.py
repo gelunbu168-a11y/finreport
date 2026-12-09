@@ -11,7 +11,7 @@ from typing import Any
 
 from lxml import html as lxml_html
 
-from .html import dom_paths
+from .html import _detect_encoding, dom_paths
 
 # XBRL/iXBRL：Arelle 隔离缓存、字节溯源、facts 与 Presentation Linkbase 三表视图。
 
@@ -56,7 +56,7 @@ def _fact_offsets(raw: bytes) -> tuple[dict[str, int], list[int]]:
 def _element_paths(raw: bytes) -> dict[str, str]:
     """单次 DFS 构建 iXBRL 元素 id → dom_path。"""
     try:
-        parser = lxml_html.HTMLParser(encoding="utf-8", recover=True)
+        parser = lxml_html.HTMLParser(encoding=_detect_encoding(raw), recover=True)
         root = lxml_html.fromstring(raw, parser=parser)
     except Exception:  # noqa: BLE001
         return {}

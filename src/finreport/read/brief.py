@@ -195,7 +195,7 @@ def build_brief(
         title=meta["title"],
         period=meta["period"],
         currency=compact.currency,
-        facts=compact.lines[:0],
+        facts=[asdict(line) for line in compact.lines],
         alerts=[alert.to_dict() for alert in radar.alerts],
         est_tokens=meta["est_tokens"],
         out_dir=str(directory),

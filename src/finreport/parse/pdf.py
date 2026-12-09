@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -25,7 +26,9 @@ from .vlm import VlmOcrConfig, load_cached_vlm_page, parse_vlm_tables
 _MAX_PDF_SIZE = 200 * 1024 * 1024
 _DIGIT_RE = re.compile(r"\d[\d,.]*")
 # 布局分析（find_tables 的 ONNX 通道）是 PDF 解析热点；缓存最终表格结果，不改变提取规则。
-_TABLE_CACHE_VERSION = f"1|{getattr(pymupdf, 'VersionBind', 'unknown')}"
+# 前缀是提取逻辑版本：改动 tables.py / text_norm.py 的表格语义时必须手动递增，否则旧缓存永久回放。
+_TABLE_EXTRACT_VERSION = "2"
+_TABLE_CACHE_VERSION = f"{_TABLE_EXTRACT_VERSION}|{getattr(pymupdf, 'VersionBind', 'unknown')}"
 
 
 def _load_table_cache(paths: FinreportPaths, file_hash: str) -> tuple[dict[str, Any], Path]:
@@ -164,9 +167,13 @@ def _should_skip_table_page(
         if _image_area_ratio(page, rects) > 0.8:
             return True
     _, printable = text_quality(text)
+    try:
+        page_fonts = page.get_fonts(full=True)
+    except Exception:  # noqa: BLE001 —— 损坏字体字典不能让整篇 PDF 解析失败
+        page_fonts = []
     unrecoverable = any(
         is_unrecoverable_font(document, int(font[0]), str(font[2]), font_cache)
-        for font in page.get_fonts(full=True)
+        for font in page_fonts
     )
     return (_mojibake_ratio(text) > 0.02 or printable < 0.6) and unrecoverable
 
@@ -301,13 +308,14 @@ def parse_pdf(
         if not skip_page and likely_table:
             cache_key = str(page_number)
             if cache_key in cached_tables:
-                tables = cached_tables[cache_key]
+                # 深拷贝：后续 VLM 合并会 extend tables，绝不能污染缓存对象。
+                tables = copy.deepcopy(cached_tables[cache_key])
             else:
                 try:
                     tables = _tables_for_page(
                         page, page_number, extract_unit_declaration(page_text[:1200]) or ""
                     )
-                    cached_tables[cache_key] = tables
+                    cached_tables[cache_key] = copy.deepcopy(tables)
                     cache_dirty = True
                 except Exception as exc:  # noqa: BLE001
                     diagnostics.append(

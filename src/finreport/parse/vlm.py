@@ -198,7 +198,8 @@ def parse_vlm_tables(markdown: str) -> list[dict[str, Any]]:
         block: list[list[str]] = []
         while index < len(lines) and lines[index].startswith("|"):
             cells = [cell.strip() for cell in lines[index].strip("|").split("|")]
-            if not all(re.fullmatch(r":?-{3,}:?", cell or "") for cell in cells):
+            # GFM 分隔行允许 1 个以上连字符与空对齐单元，否则分隔行会泄漏成数据行。
+            if not all(re.fullmatch(r":?-+:?|", cell) for cell in cells):
                 block.append(cells)
             index += 1
         if len(block) >= 2:
